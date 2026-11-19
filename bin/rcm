@@ -989,6 +989,9 @@ DEFAULT_CONFIGS: dict[str, str] = {
 #   launcher.<Name>  a command line; several per protocol is normal
 #   detect.process   regex matched against process command lines to spot a session
 #   detect.window    window-title pattern used to find that session's window
+#   share            Windows: a share to log on to before launching, e.g. c$ --
+#                    \\{host}\c$ with the connection's credentials, so Explorer
+#                    can open it on a PC never reached before
 #
 # Credential typing (optional; omit the whole block if the client handles auth)
 #   inject.window_class  X11 class of the credential dialog; on Windows its window
@@ -1544,6 +1547,8 @@ def launch(c: Conn, proto: str = "", launcher: str = "") -> str:
             raise RuntimeError(
                 f"pre hook failed (exit {completed.returncode}): "
                 f"{completed.stderr.strip() or rendered}")
+    share = (p.extras.get("share") or "").strip()
+    share_note = open_share_session(c, p, share, via_name) if share else ""
     if via_name:
         local_port = open_via_tunnel(via_name, c.host, c.port_for(p))
         argv = build_argv(c, p.id, launcher,
@@ -1554,6 +1559,7 @@ def launch(c: Conn, proto: str = "", launcher: str = "") -> str:
         spawn_detached(argv, env=p.env or None)
         result = f"{p.label} -> {c.sel} ({c.host}) via {Path(argv[0]).name}"
     forget_sessions()
+    result += share_note
     if via_name:
         result += f" (through via {via_name})"
     log_event("launch", sel=c.sel, host=c.host, protocol=p.id,
@@ -1569,6 +1575,47 @@ def launch(c: Conn, proto: str = "", launcher: str = "") -> str:
     if mac and c.extra.get("rcm-mac") != mac:
         set_connection_extra(c, "rcm-mac", mac)
     return result
+
+
+@help_topic("share-logon", "Opening C$ and other shares",
+            ("share", "c$", "d$", "explorer", "smb", "admin share", "unc"),
+            section="Connections")
+def open_share_session(c: Conn, p: Protocol, share: str,
+                       via_name: str = "") -> str:
+    """A protocol with `share = c$` logs on to \\\\host\\c$ before it launches.
+
+    Explorer opens \\\\host\\c$ only with a session Windows already holds, so
+    without this a share protocol worked only on a PC reached by hand
+    before. The connection's credential chain gives the account and
+    password -- `Group@<protocol>` first, as for any protocol -- and they go
+    straight to Windows (WNetAddConnection2), never onto a command line and
+    never into Windows' saved credentials; the session ends at sign-out. A
+    session already open to that PC, even under another account, is used
+    as it is. With no password on the chain the launch goes ahead and
+    Windows uses whatever it already has. A wrong password stops it with
+    Windows' own reason, and a PC that does not answer on port 445 stops it
+    in two seconds rather than Windows' forty. A via gateway cannot carry
+    it: SMB goes to the host itself.
+    """
+    unc = f"\\\\{c.host}\\{share}"
+    if via_name:
+        raise RuntimeError(f"{p.label}: cannot log on to {unc} through via "
+                           f"{via_name} -- SMB needs the host itself")
+    user, password = creds_lookup(c.sel, c.username, proto=p.id)
+    # Windows waits ~40 s on a PC that is off before it says so; SMB's port
+    # says it in two.
+    if not probe_host(c.host, 445, timeout=2.0):
+        raise RuntimeError(f"{unc}: nothing answers on port 445 (SMB) -- "
+                           "the PC is off, unreachable, or firewalled")
+    if not password:
+        log_event("share", sel=c.sel, unc=unc, logon="none")
+        return f" (no password on its chain -- {unc} opens only if Windows " \
+               "already holds a session)"
+    unc, ours = PLATFORM.smb_connect(c.host, share, user, password)
+    log_event("share", sel=c.sel, unc=unc, user=user,
+              logon="new" if ours else "existing")
+    return f" (logged on to {unc} as {user})" if ours else \
+        f" ({unc} already open)"
 
 
 def inject_credentials(c: Conn, p: Protocol, argv: list[str]) -> str:

@@ -847,7 +847,8 @@ class WindowsNative:
         """
         unc = f"\\\\{host}\\{share}"
         w32 = self._win32()
-        code = w32.add_connection(unc, user, password)
+        # No account means the default one: NULL, not an empty name.
+        code = w32.add_connection(unc, user or None, password)
         if code == 0:
             return unc, True
         if code == 1219 and os.path.isdir(unc):

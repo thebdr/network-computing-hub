@@ -214,6 +214,25 @@ launcher.Native = {exe} /connect:{host}:{port}
 
 `rcm detect radmin` ranks the installs it can find; `--write` records the best one.
 
+On Windows, `share = c$` makes a protocol log on to `\\{host}\c$` with the
+connection's credentials before its launcher runs. Explorer opens an admin share
+only with a session Windows already holds, so without it `explorer '\\{host}\c$'`
+worked only on PCs reached by hand before:
+
+```ini
+[protocol:cshare]
+label = C$
+port = 445
+launcher.Explorer = explorer '\\{host}\c$'
+share = c$
+```
+
+The password comes from the credential chain (`Group@cshare` first) and goes to
+Windows' API — never a command line, never Windows' saved credentials; the session
+ends at sign-out. A session already open to that PC is used as it is; a PC that does
+not answer on 445 fails in two seconds; a wrong password stops the launch with
+Windows' reason.
+
 ### Typing credentials into a prompt
 
 Some clients refuse to take a password on the command line — Radmin has no
@@ -577,6 +596,9 @@ Things that cost real time, kept here so they cost you less:
   dialog showed "FVT_LaPoste/TRIB/bSorter…" under a column sized to the word "Host".
   Measure the longest value and set the column's minimum width; `width-chars`
   counts average characters and still cuts real names short.
+- **`WNetAddConnection2` waits about 40 s on a PC that is off** before it reports
+  "the network name cannot be found". A two-second connect to port 445 first says
+  the same thing at once.
 - **A TCP connect can be answered by the network, not the host.** On a corporate
   network every address "accepted" 80 and 443 — including `192.0.2.1`, which
   RFC 5737 reserves so that no machine ever has it — so a Web connection showed
