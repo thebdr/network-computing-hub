@@ -5,6 +5,10 @@
 #
 # Binding syntax is Cinnamon's: <Super> <Ctrl> <Alt> <Shift> plus a key,
 # e.g. <Super>r, <Super><Alt>1, <Super>grave.
+#
+# On Windows <Super> is the Windows key. Windows keeps Win+letter and
+# Win+digit for itself (Win+R is Run), so hold Ctrl, Alt or Shift with it:
+# `rcm init` writes <Ctrl><Alt><Super>r, ...w and ...q there.
 
 [global]
 # Raise the manager

@@ -5,9 +5,10 @@ LinuxX11 is the reference implementation — the exact behaviour the manager
 has always had, moved here verbatim. WindowsNative is the port's landing
 strip: the pieces that could be written and parse-tested now are real
 (detached spawn, process listing, ARP lookup, opening files, credentials
-through the `keyring` package, and typing them into a prompt through
-user32), and everything still owned by later phases of the port plan
-raises PlatformError naming that plan, so nothing degrades silently.
+through the `keyring` package, typing them into a prompt through user32,
+and system-wide hotkeys through RegisterHotKey), and everything still
+owned by later phases of the port plan raises PlatformError naming that
+plan, so nothing degrades silently.
 
 `PLATFORM` is chosen once from sys.platform; the rest of the code imports it
 and never asks "which OS?" again. The output parsers are module-level pure
@@ -195,15 +196,111 @@ def keysym_chord_to_vks(chord: str) -> list[tuple[int, bool]]:
 
 
 # --------------------------------------------------------------------------- #
+# shortcuts.conf bindings -> Windows hotkeys
+# --------------------------------------------------------------------------- #
+MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN = 0x1, 0x2, 0x4, 0x8
+_HOTKEY_MODIFIERS = {"super": MOD_WIN, "win": MOD_WIN,
+                     "primary": MOD_CONTROL, "control": MOD_CONTROL,
+                     "ctrl": MOD_CONTROL, "ctl": MOD_CONTROL,
+                     "alt": MOD_ALT, "mod1": MOD_ALT,
+                     "shift": MOD_SHIFT, "shft": MOD_SHIFT}
+# GDK key names with a virtual key of their own, on any layout.
+_VK_HOTKEY = {**_VK_NAMED, "Page_Up": 0x21, "Page_Down": 0x22, "Pause": 0x13,
+              "Print": 0x2C, "Scroll_Lock": 0x91, "Menu": 0x5D,
+              "KP_Multiply": 0x6A, "KP_Add": 0x6B, "KP_Subtract": 0x6D,
+              "KP_Decimal": 0x6E, "KP_Divide": 0x6F,
+              **{f"KP_{n}": 0x60 + n for n in range(10)},
+              **{f"F{n}": 0x6F + n for n in range(13, 25)}}
+# The only keys a hotkey may take without Ctrl, Alt or Win: nothing types
+# with them, so no program loses a key it needs.
+_VK_ALONE = {0x13, 0x2C, 0x91, *range(0x70, 0x88)}    # Pause, Print, Scroll, F1-F24
+# GDK names for the ASCII punctuation; which key types each depends on the
+# keyboard layout, so these go through vk_for_char.
+_KEYSYM_CHARS = {
+    "grave": "`", "minus": "-", "equal": "=", "bracketleft": "[",
+    "bracketright": "]", "backslash": "\\", "semicolon": ";", "apostrophe": "'",
+    "comma": ",", "period": ".", "slash": "/", "plus": "+", "less": "<",
+    "greater": ">", "asciitilde": "~", "exclam": "!", "at": "@",
+    "numbersign": "#", "dollar": "$", "percent": "%", "asciicircum": "^",
+    "ampersand": "&", "asterisk": "*", "parenleft": "(", "parenright": ")",
+    "underscore": "_", "braceleft": "{", "braceright": "}", "bar": "|",
+    "colon": ":", "quotedbl": '"', "question": "?"}
+
+
+def keysym_char(name: str) -> str:
+    """The character a GDK key name stands for ("ograve" -> "ò"), or "".
+
+    The ASCII names are known here; the rest (every layout's own letters) are
+    asked of GDK, which a Python without PyGObject cannot do.
+    """
+    if len(name) == 1:
+        return name
+    if name in _KEYSYM_CHARS:
+        return _KEYSYM_CHARS[name]
+    try:
+        import gi
+        gi.require_version("Gdk", "3.0")
+        from gi.repository import Gdk
+    # No PyGObject, no GDK 3, or a `gi` folder that is not PyGObject at all.
+    except (ImportError, ValueError, AttributeError):
+        return ""
+    code = Gdk.keyval_to_unicode(Gdk.keyval_from_name(name))
+    return chr(code) if code else ""
+
+
+def binding_to_hotkey(binding: str, vk_for_char=None) -> tuple[int, int]:
+    """A shortcuts.conf binding ("<Super><Alt>1") -> (MOD_* flags, virtual key).
+
+    `vk_for_char(char)` names the key that types a character on the current
+    keyboard layout (0 for none); letters, digits and the named keys need no
+    layout. Raises ValueError saying what is wrong with the binding: a
+    modifier or key Windows does not have, or a key that would be taken from
+    every program because nothing is held with it.
+    """
+    mods = 0
+    for name in re.findall(r"<([^<>]*)>", binding):
+        flag = _HOTKEY_MODIFIERS.get(name.strip().lower())
+        if flag is None:
+            raise ValueError(f"Windows has no <{name}> key")
+        mods |= flag
+    key = re.sub(r"<[^<>]*>", "", binding).strip()
+    if not key:
+        raise ValueError("it names no key, only modifiers")
+    if len(key) == 1 and key.isascii() and key.isalnum():
+        vk = ord(key.upper())
+    else:
+        vk = _VK_HOTKEY.get(key, 0)
+    if not vk:
+        char = keysym_char(key)
+        vk = vk_for_char(char) if char and vk_for_char else 0
+        if not vk:
+            raise ValueError(f"this keyboard has no {key!r} key")
+    if not mods & (MOD_WIN | MOD_CONTROL | MOD_ALT) and vk not in _VK_ALONE:
+        raise ValueError("it needs Ctrl, Alt or Win -- alone it would take "
+                         "the key from every program")
+    return mods, vk
+
+
+# --------------------------------------------------------------------------- #
 # Linux / X11 — the machine this grew up on
 # --------------------------------------------------------------------------- #
 class LinuxX11:
     name = "linux-x11"
     window_control = True      # xdotool: search, activate, move, type
     system_shortcuts = True    # Cinnamon custom keybindings via gsettings
+    hotkey_agent = False       # ...which run a command per key: nothing of ours stays running
+    shortcut_host = "Cinnamon"
+    shortcut_hint = ""
+    super_name = "Super"
     desktop_files = True       # .desktop launcher + hicolor icon theme
 
     _keyring_backend = None    # lazy (Secret module, schema)
+
+    # Capturing a shortcut: X says it all in the key event itself.
+    super_keycodes: tuple[int, ...] = ()
+
+    def captured_key(self, hardware_keycode: int) -> str:
+        return ""
 
     # ---- processes -------------------------------------------------------- #
     def spawn_detached(self, argv: list[str], env: dict | None = None) -> None:
@@ -441,6 +538,133 @@ class _Win32:
         m.WNetCancelConnection2W.argtypes = [wt.LPCWSTR, wt.DWORD, wt.BOOL]
         m.WNetCancelConnection2W.restype = wt.DWORD
 
+        # Hotkeys: a window to receive them, and the loop that serves it.
+        LRESULT = ctypes.c_ssize_t
+        self.WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wt.HWND, wt.UINT,
+                                          wt.WPARAM, wt.LPARAM)
+
+        class WNDCLASSW(ctypes.Structure):
+            _fields_ = [("style", wt.UINT), ("lpfnWndProc", self.WNDPROC),
+                        ("cbClsExtra", ctypes.c_int), ("cbWndExtra", ctypes.c_int),
+                        ("hInstance", wt.HINSTANCE), ("hIcon", wt.HICON),
+                        ("hCursor", wt.HANDLE), ("hbrBackground", wt.HBRUSH),
+                        ("lpszMenuName", wt.LPCWSTR),
+                        ("lpszClassName", wt.LPCWSTR)]
+
+        self.WNDCLASSW = WNDCLASSW
+        u.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+        u.RegisterClassW.restype = wt.ATOM
+        u.CreateWindowExW.argtypes = [
+            wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.HWND, wt.HMENU,
+            wt.HINSTANCE, wt.LPVOID]
+        u.CreateWindowExW.restype = wt.HWND
+        u.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+        u.DefWindowProcW.restype = LRESULT
+        u.PostQuitMessage.argtypes = [ctypes.c_int]
+        u.GetMessageW.argtypes = [ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT]
+        u.GetMessageW.restype = ctypes.c_int     # -1 on error, not just 0/1
+        u.TranslateMessage.argtypes = [ctypes.POINTER(wt.MSG)]
+        u.DispatchMessageW.argtypes = [ctypes.POINTER(wt.MSG)]
+        u.DispatchMessageW.restype = LRESULT
+        u.UnregisterClassW.argtypes = [wt.LPCWSTR, wt.HINSTANCE]
+        u.RegisterHotKey.argtypes = [wt.HWND, ctypes.c_int, wt.UINT, wt.UINT]
+        u.UnregisterHotKey.argtypes = [wt.HWND, ctypes.c_int]
+        u.FindWindowW.argtypes = [wt.LPCWSTR, wt.LPCWSTR]
+        u.FindWindowW.restype = wt.HWND
+        u.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+        u.SendMessageTimeoutW.argtypes = [
+            wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM, wt.UINT, wt.UINT,
+            ctypes.POINTER(ctypes.c_size_t)]
+        u.SendMessageTimeoutW.restype = LRESULT
+        u.VkKeyScanW.argtypes = [wt.WCHAR]
+        u.VkKeyScanW.restype = ctypes.c_short
+        u.MessageBoxW.argtypes = [wt.HWND, wt.LPCWSTR, wt.LPCWSTR, wt.UINT]
+        k.GetModuleHandleW.argtypes = [wt.LPCWSTR]
+        k.GetModuleHandleW.restype = wt.HMODULE
+
+    # ---- hotkeys ----------------------------------------------------------- #
+    WM_DESTROY, WM_CLOSE, WM_HOTKEY = 0x0002, 0x0010, 0x0312
+    WM_AGENT_OWNS = 0x8001              # WM_APP + 1: "is (mods << 16 | vk) yours?"
+    MOD_NOREPEAT = 0x4000               # a held key fires once, not at the repeat rate
+
+    def vk_for_char(self, char: str) -> int:
+        """The key that types char on the current keyboard layout, or 0."""
+        if len(char) != 1 or ord(char) > 0xFFFF:
+            return 0
+        code = self.user32.VkKeyScanW(char)
+        return 0 if code == -1 else code & 0xFF
+
+    def hotkey_free(self, mods: int, vk: int) -> bool:
+        """Whether RegisterHotKey takes the combination now. Taken and handed
+        straight back: Windows has no call that only asks."""
+        probe = 0xBFFF                  # the last id an application may use
+        if not self.user32.RegisterHotKey(None, probe, mods | self.MOD_NOREPEAT, vk):
+            return False
+        self.user32.UnregisterHotKey(None, probe)
+        return True
+
+    def agent_window(self, class_name: str) -> int:
+        return self.user32.FindWindowW(class_name, None) or 0
+
+    def agent_owns(self, hwnd: int, mods: int, vk: int) -> bool | None:
+        """Ask a running agent whether it holds the combination; None when
+        it does not answer."""
+        reply = self.ctypes.c_size_t(0)
+        sent = self.user32.SendMessageTimeoutW(
+            hwnd, self.WM_AGENT_OWNS, (mods << 16) | vk, 0,
+            0x2, 1000, self.ctypes.byref(reply))            # SMTO_ABORTIFHUNG
+        return bool(reply.value) if sent else None
+
+    def close_window(self, hwnd: int) -> None:
+        self.user32.PostMessageW(hwnd, self.WM_CLOSE, 0, 0)
+
+    def hotkey_loop(self, class_name: str, combos: list[tuple[int, int]],
+                    fired) -> None:
+        """Hold `combos` [(mods, vk)] and call fired(index) on each press,
+        until the agent's window is closed (WM_CLOSE, or the logon ending).
+
+        The window is never shown: it is where WM_HOTKEY arrives, and what
+        other rcm processes find by its class to ask or stop the agent.
+        `fired` runs on this thread, between messages, so it must return at
+        once. A combination Windows refuses is simply not held; agent_owns
+        says so.
+        """
+        ctypes, u = self.ctypes, self.user32
+        owned: set[tuple[int, int]] = set()
+
+        def handle(hwnd, message, wparam, lparam):
+            if message == self.WM_HOTKEY:
+                fired(wparam)
+                return 0
+            if message == self.WM_AGENT_OWNS:
+                return int((wparam >> 16, wparam & 0xFFFF) in owned)
+            if message == self.WM_DESTROY:
+                u.PostQuitMessage(0)
+                return 0
+            return u.DefWindowProcW(hwnd, message, wparam, lparam)
+
+        callback = self.WNDPROC(handle)      # kept alive for the loop's lifetime
+        instance = self.kernel32.GetModuleHandleW(None)
+        window_class = self.WNDCLASSW(lpfnWndProc=callback, hInstance=instance,
+                                      lpszClassName=class_name)
+        if not u.RegisterClassW(ctypes.byref(window_class)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            hwnd = u.CreateWindowExW(0, class_name, class_name, 0,
+                                     0, 0, 0, 0, None, None, instance, None)
+            if not hwnd:
+                raise ctypes.WinError(ctypes.get_last_error())
+            for index, (mods, vk) in enumerate(combos):
+                if u.RegisterHotKey(hwnd, index, mods | self.MOD_NOREPEAT, vk):
+                    owned.add((mods, vk))
+            message = self.wt.MSG()
+            while u.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:
+                u.TranslateMessage(ctypes.byref(message))
+                u.DispatchMessageW(ctypes.byref(message))
+        finally:
+            u.UnregisterClassW(class_name, instance)
+
     def add_connection(self, unc: str, user: str, password: str) -> int:
         """Authenticate to a share without mapping a drive letter. 0 = done."""
         resource = self.NETRESOURCEW(dwType=1, lpRemoteName=unc)   # RESOURCETYPE_DISK
@@ -583,11 +807,16 @@ class _Win32:
 class WindowsNative:
     name = "windows"
     window_control = False
-    system_shortcuts = False   # RegisterHotKey belongs to the planned tray agent
+    system_shortcuts = True    # RegisterHotKey, held by `rcm agent`
+    hotkey_agent = True        # Windows keeps no key -> command registry
+    shortcut_host = "Windows"
+    shortcut_hint = ("Windows keeps Win+letter and Win+digit for itself: "
+                     "hold Ctrl, Alt or Shift with them.")
+    super_name = "Win"
     desktop_files = False
 
-    _TRAY_AGENT = ("not available on Windows yet -- window control and "
-                   "hotkeys arrive with the tray agent phase of the port plan")
+    _TRAY_AGENT = ("not available on Windows yet -- moving windows arrives "
+                   "with the tray agent phase of the port plan")
 
     # ---- processes -------------------------------------------------------- #
     def spawn_detached(self, argv: list[str], env: dict | None = None) -> None:
@@ -728,6 +957,103 @@ class WindowsNative:
     def credential_typing_problem(self) -> str:
         return ""
 
+    # ---- hotkeys ----------------------------------------------------------- #
+    # Windows has no registry of "this key runs that command": a combination
+    # belongs to whichever running program asked for it first. So one small
+    # windowless process, `rcm agent`, holds them all and acts on each press.
+    _AGENT_CLASS = "rcm-hotkey-agent"       # one per logon session
+    _RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+    _RUN_VALUE = "NetworkComputingHub hotkeys"
+
+    # Capturing a shortcut. GDK on Windows never reports the Windows key as a
+    # modifier -- Win+Alt+1 arrives as <Alt>1 -- only as a key of its own,
+    # pressed and released: these are its two hardware keycodes, so whoever
+    # captures can follow it. Asking Windows instead whether the key is down
+    # (GetKeyState, GetAsyncKeyState) answers for the last message GDK has
+    # read, which is ahead of the event being handled: measured, both missed
+    # the key on a quick press.
+    super_keycodes = (0x5B, 0x5C)           # VK_LWIN, VK_RWIN
+
+    def captured_key(self, hardware_keycode: int) -> str:
+        """The letter or digit on a key being captured, or "" for any other.
+
+        GDK names a key by what the held modifiers make it type, so Shift+1
+        is "exclam" and AltGr+E is "EuroSign". The hardware keycode is the
+        virtual key, which says which key it was.
+        """
+        vk = hardware_keycode
+        return chr(vk).lower() if 0x30 <= vk <= 0x39 or 0x41 <= vk <= 0x5A else ""
+
+    def hotkey_for(self, binding: str) -> tuple[int, int]:
+        """binding_to_hotkey on this PC's keyboard layout."""
+        return binding_to_hotkey(binding, self._win32().vk_for_char)
+
+    def hotkey_free(self, mods: int, vk: int) -> bool:
+        return self._win32().hotkey_free(mods, vk)
+
+    def hotkey_agent_running(self) -> bool:
+        return bool(self._win32().agent_window(self._AGENT_CLASS))
+
+    def hotkey_agent_owns(self, mods: int, vk: int) -> bool | None:
+        """Whether the running agent holds the combination; None with no
+        agent, or one that does not answer."""
+        w32 = self._win32()
+        hwnd = w32.agent_window(self._AGENT_CLASS)
+        return w32.agent_owns(hwnd, mods, vk) if hwnd else None
+
+    def hotkey_agent_stop(self, timeout: float = 5.0) -> bool:
+        """Close the running agent; True once it is gone (or was not there).
+        Its combinations are free again the moment its window is."""
+        w32 = self._win32()
+        hwnd = w32.agent_window(self._AGENT_CLASS)
+        if not hwnd:
+            return True
+        w32.close_window(hwnd)
+        deadline = time.time() + timeout
+        while w32.agent_window(self._AGENT_CLASS):
+            if time.time() > deadline:
+                return False
+            time.sleep(0.05)
+        return True
+
+    def hotkey_agent_run(self, combos: list[tuple[int, int]], fired) -> bool:
+        """Be the agent until told to stop. False, at once, when one is
+        already running: two would only race for the same combinations."""
+        w32 = self._win32()
+        if w32.agent_window(self._AGENT_CLASS):
+            return False
+        w32.hotkey_loop(self._AGENT_CLASS, combos, fired)
+        return True
+
+    def hotkey_autostart(self, argv: list[str] | None) -> None:
+        """Start `argv` at every logon (the user's own Run key), or with
+        None stop doing so."""
+        import winreg
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, self._RUN_KEY, 0,
+                                winreg.KEY_SET_VALUE) as key:
+            if argv:
+                # Explorer reads this, so paths are spelled its way. MSYS2's
+                # Python, started from its own shell, writes them with "/" --
+                # pathlib included, so it is no help here.
+                command = subprocess.list2cmdline(
+                    part.replace("/", "\\") if os.path.isabs(part) else part
+                    for part in argv)
+                winreg.SetValueEx(key, self._RUN_VALUE, 0, winreg.REG_SZ, command)
+                return
+            try:
+                winreg.DeleteValue(key, self._RUN_VALUE)
+            except FileNotFoundError:
+                pass
+
+    def hotkey_autostart_command(self) -> str:
+        """The command line registered to start at logon, or ""."""
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, self._RUN_KEY) as key:
+                return str(winreg.QueryValueEx(key, self._RUN_VALUE)[0])
+        except OSError:
+            return ""
+
     # ---- network / displays ----------------------------------------------- #
     def ping(self, host: str, timeout: float = 1.0) -> bool | None:
         """One ICMP echo, in this process (IcmpSendEcho needs no admin and
@@ -776,7 +1102,17 @@ class WindowsNative:
 
     # ---- desktop conveniences --------------------------------------------- #
     def notify(self, message: str) -> None:
-        print(f"rcm: {message}", file=sys.stderr)
+        """On the console when there is one. A windowed program (the hotkey
+        agent, the .exe) has nowhere to print, so it says it in a box --
+        from a thread of its own, since the box waits to be closed."""
+        if self.console_attached():
+            print(f"rcm: {message}", file=sys.stderr)
+            return
+        flags = 0x30 | 0x10000 | 0x40000    # warning icon, foreground, topmost
+        # Not the manager's own title: `rcm focus` finds the manager by it.
+        threading.Thread(target=self._win32().user32.MessageBoxW, daemon=True,
+                         args=(None, message, "Remote Connections: shortcut",
+                               flags)).start()
 
     def open_path(self, target: str) -> None:
         with _dll_dir_not_inherited():
