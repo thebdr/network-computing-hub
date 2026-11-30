@@ -58,6 +58,7 @@ CREDS = APP / "creds.conf"
 PROTOCOLS_FILE = APP / "protocols.conf"
 LEGACY_LAUNCHERS = APP / "protocols.conf"
 SHORTCUTS = APP / "shortcuts.conf"
+AHK_SCRIPT = APP / "rcm-shortcuts.ahk"    # written on request: `rcm shortcuts ahk`
 UI_CONF = APP / "ui.conf"
 WORKSPACES_CONF = APP / "workspaces.conf"
 BACKUPS_CONF = APP / "backups.conf"
@@ -3334,11 +3335,16 @@ def agent_install(wait_seconds: float = 15.0) -> tuple[int, list[str]]:
             free += 1
         else:
             warnings.append(f"{binding_label(binding)} {TAKEN}")
+    # AutoHotkey, where its script is in use, takes the keys itself and
+    # hands them over: the agent is wanted even holding none of them.
+    handed = bool(plan) and AHK_SCRIPT.is_file()
+    if handed:
+        write_ahk_script()
     try:
-        PLATFORM.hotkey_autostart(agent_argv() if free else None)
+        PLATFORM.hotkey_autostart(agent_argv() if free or handed else None)
     except OSError as problem:
         warnings.append(f"not set to start at logon: {problem}")
-    if not free:
+    if not (free or handed):
         return 0, warnings
     spawn_detached(agent_argv())
     deadline = time.time() + wait_seconds
@@ -3353,14 +3359,153 @@ def agent_install(wait_seconds: float = 15.0) -> tuple[int, list[str]]:
 
 
 def agent_remove() -> int:
-    """Stop the agent and its start at logon; how many keys it was holding."""
+    """Stop the agent and its start at logon; how many keys it was holding.
+    An AutoHotkey script written from them is left holding none."""
     held = sum(1 for _args, _binding, combo in hotkey_plan()[0]
                if PLATFORM.hotkey_agent_owns(*combo))
     if not PLATFORM.hotkey_agent_stop():
         raise PlatformError("the running hotkey agent did not stop; end "
                             "it from Task Manager")
     PLATFORM.hotkey_autostart(None)
+    if AHK_SCRIPT.is_file():
+        write_ahk_script(keys=False)
     return held
+
+
+def ahk_quote(text: str) -> str:
+    """text as an AutoHotkey v2 string literal.
+
+    The semicolon too: after a space it starts a comment even inside
+    quotes, which cut a connection named "Line 1 ; spare" in two.
+    """
+    return ("'" + text.replace("`", "``").replace("'", "`'").replace(";", "`;")
+            + "'")
+
+
+def ahk_script(keys: bool = True) -> tuple[str, int, list[str]]:
+    """shortcuts.conf as an AutoHotkey v2 script: (its text, how many keys
+    it holds, what could not be one and why). keys=False: holding none.
+
+    For the programs RegisterHotKey cannot get ahead of. A remote-control
+    viewer -- Radmin, a full-screen RDP session -- installs a keyboard hook
+    and sends every key to the other PC, so Windows never gets as far as
+    the agent's hotkeys. AutoHotkey's own hook, put in again after each
+    change of foreground window, is called before theirs. It does not act
+    itself: it tells the agent which combination was pressed
+    (PLATFORM.hotkey_press_address), so a press costs nothing more than it
+    does without AutoHotkey; only with no agent running does it start rcm.
+
+    Three things in the script were measured against a stand-in viewer, not
+    assumed. Polling the foreground window lost the race with the viewer's
+    hook; the foreground event, acted on 150 ms and again 700 ms later, won
+    it. A hook put back in forgets which modifiers are held, so ^!key
+    hotkeys missed the second tap of a held Alt; hence *key hotkeys under a
+    condition that asks Windows. And a space before a semicolon starts a
+    comment even inside a quoted string.
+    """
+    plan, problems = hotkey_plan() if keys else ([], [])
+    agent_class, press = PLATFORM.hotkey_press_address()
+    labels = {tuple(args): name for _id, name, args, _b in shortcut_actions()}
+    lines = [
+        "; Written by `rcm shortcuts ahk` from shortcuts.conf -- do not edit.",
+        "; Change a key in the manager, or in shortcuts.conf and then run",
+        "; `rcm shortcuts install`: this file is written again, and a running",
+        "; copy reloads itself.",
+        ";",
+        "; AutoHotkey takes each key with its keyboard hook, which sees a key",
+        "; before any program does -- also before the ones that keep the",
+        "; keyboard to themselves, like Radmin or a full-screen RDP session,",
+        "; where rcm's own agent never gets it. The press is handed to that",
+        "; agent; with none running, rcm is started for it instead.",
+        "#Requires AutoHotkey v2.0",
+        "#SingleInstance Force",
+        "#UseHook",
+        "DetectHiddenWindows true",
+        "SetTimer(ReloadWhenRewritten, 2000)",
+        "; 3 is EVENT_SYSTEM_FOREGROUND: another window came to the front.",
+        'DllCall("SetWinEventHook", "UInt", 3, "UInt", 3, "Ptr", 0, "Ptr", '
+        'CallbackCreate(WindowCameForward, "F"), "UInt", 0, "UInt", 0, '
+        '"UInt", 0, "Ptr")',
+        "",
+    ]
+    for args, binding, (mods, vk) in plan:
+        command = PLATFORM.command_line(agent_argv()[:-1] + args)
+        lines += [f"#HotIf Held({mods:#x})",
+                  f"*vk{vk:02X}::Press({(mods << 16) | vk:#x}, {ahk_quote(command)})"
+                  f"    ; {binding_label(binding)}  {labels[tuple(args)]}"]
+    if not plan:
+        lines.append("; No keys: " + ("none is bound in shortcuts.conf." if keys else
+                                      "they were removed with `rcm shortcuts remove`."))
+    lines += [f"; left out: {problem}" for problem in problems]
+    lines += [
+        "#HotIf",
+        "",
+        "; Whether exactly these of Alt 1, Ctrl 2, Shift 4, Win 8 are down, asked",
+        "; of Windows at each press. AutoHotkey's own count of them starts again",
+        "; from none whenever its hook is put back in (see below), which is in",
+        "; the middle of Alt held and W tapped twice.",
+        "Held(modifiers) {",
+        "    if Down(0x12) != ((modifiers & 1) != 0)",
+        "        return false",
+        "    if Down(0x11) != ((modifiers & 2) != 0)",
+        "        return false",
+        "    if Down(0x10) != ((modifiers & 4) != 0)",
+        "        return false",
+        "    return (Down(0x5B) || Down(0x5C)) = ((modifiers & 8) != 0)",
+        "}",
+        "",
+        "Down(key) {",
+        '    return DllCall("GetAsyncKeyState", "Int", key, "Short") < 0',
+        "}",
+        "",
+        "Press(combination, command) {",
+        "    ; Alt or Win let go with nothing typed opens the window's menu or the",
+        "    ; Start menu, and the key itself never reaches Windows: type a blank.",
+        "    if (combination >> 16) & 9",
+        '        Send("{Blind}{vkE8}")',
+        "    try {",
+        f"        if SendMessage({press:#x}, combination, 0, , "
+        f"{ahk_quote('ahk_class ' + agent_class)})",
+        "            return",
+        "    }",
+        "    Run(command)",
+        "}",
+        "",
+        "; Hooks are called newest first, and such a program puts its own in",
+        "; when it takes the keyboard. So ours goes in again a moment after any",
+        "; window comes to the front, and once more for a program slow about it.",
+        "WindowCameForward(hook, event, hwnd, object, child, thread, time) {",
+        "    SetTimer(StayFirst, -150)",
+        "    SetTimer(StayFirstLate, -700)",
+        "}",
+        "",
+        "StayFirst() {",
+        "    InstallKeybdHook(true, true)",
+        "}",
+        "",
+        "StayFirstLate() {",
+        "    InstallKeybdHook(true, true)",
+        "}",
+        "",
+        "ReloadWhenRewritten() {",
+        "    static written := FileGetTime(A_ScriptFullPath)",
+        "    if FileGetTime(A_ScriptFullPath) != written",
+        "        Reload",
+        "}",
+    ]
+    return "\n".join(lines) + "\n", len(plan), problems
+
+
+def write_ahk_script(dest: Path | None = None,
+                     keys: bool = True) -> tuple[Path, int, list[str]]:
+    """Write ahk_script() to dest (AHK_SCRIPT by default), whole or not at
+    all: a running AutoHotkey reloads the file the moment it changes."""
+    dest = Path(dest) if dest else AHK_SCRIPT
+    text, count, problems = ahk_script(keys)
+    tmp = dest.with_name(dest.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(dest)
+    return dest, count, problems
 
 
 def run_hotkey_agent() -> int:
@@ -3429,6 +3574,14 @@ def shortcuts_install() -> tuple[int, list[str]]:
     holds is named when you save, and the rest still register. Next and
     previous step straight to the session on Windows; the card grid is
     Linux's.
+
+    A viewer that keeps the keyboard -- Radmin's remote screen, RDP full
+    screen -- sends every key to the other PC before Windows looks at its
+    hotkeys, so with one in front the keys do nothing. `rcm shortcuts ahk`
+    writes rcm-shortcuts.ahk for AutoHotkey v2, which takes the same keys
+    ahead of the viewer and hands each press to the agent. Run it as the
+    viewer runs (as administrator, if it does); after that it follows the
+    keys by itself, written again on every save.
     """
     if not PLATFORM.system_shortcuts:
         raise PlatformError("system shortcuts are not available on "
@@ -3615,6 +3768,7 @@ USAGE = """rcm -- remote connection manager
   rcm next | rcm prev            focus the next/previous active session
   rcm goto <sel>                 focus that session, or connect it if it isn't up
   rcm shortcuts list|install|remove   system-wide keys, from shortcuts.conf
+  rcm shortcuts ahk [file]       Windows: the same keys as an AutoHotkey v2 script
   rcm agent                      Windows: hold those keys (shortcuts install starts it)
   rcm calibrate <sel> [proto]    open a credential prompt, report it, type nothing
   rcm import <file.csv> [--overwrite] [--dry-run]
@@ -4117,6 +4271,8 @@ def main(argv: list[str]) -> int:
                 starts = PLATFORM.hotkey_autostart_command()
                 print(f"hotkey agent: {'running' if running else 'not running'}"
                       f"; at logon: {starts or 'not started'}")
+                if AHK_SCRIPT.is_file():
+                    print(f"AutoHotkey script: {AHK_SCRIPT}")
                 return 0
             for _id, name, cmdline, binding in specs:
                 state = "installed" if _id in active else "not installed"
@@ -4136,6 +4292,8 @@ def main(argv: list[str]) -> int:
             if PLATFORM.hotkey_agent and n:
                 print("held by the hotkey agent, which is running now and "
                       "starts at every logon")
+            if PLATFORM.hotkey_agent and AHK_SCRIPT.is_file():
+                print(f"{AHK_SCRIPT} written again for AutoHotkey")
             # The .exe runs this file from inside runtime\, under a name
             # nobody can type.
             me = sys.executable if FROZEN else Path(__file__).resolve()
@@ -4143,6 +4301,21 @@ def main(argv: list[str]) -> int:
             return 0
         if sub == "remove":
             print(f"{shortcuts_remove()} shortcut(s) removed")
+            return 0
+        if sub == "ahk":
+            if not PLATFORM.hotkey_agent:
+                raise PlatformError("the AutoHotkey script is for Windows; "
+                                    f"here {PLATFORM.shortcut_host} holds "
+                                    "the keys")
+            dest, count, problems = write_ahk_script(rest[1] if rest[1:] else None)
+            for problem in problems:
+                print(f"  warning: {problem}")
+            print(f"{count} shortcut(s) written to {dest}")
+            print("run it with AutoHotkey v2, started the way the programs it "
+                  "must get ahead of are\n(as administrator, if they are); "
+                  "it hands each press to the hotkey agent")
+            if dest.resolve() != AHK_SCRIPT.resolve():
+                print(f"only {AHK_SCRIPT} is written again when the keys change")
             return 0
         print(f"unknown shortcuts subcommand: {sub}", file=sys.stderr)
         return 2

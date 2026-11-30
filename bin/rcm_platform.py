@@ -281,6 +281,7 @@ def binding_to_hotkey(binding: str, vk_for_char=None) -> tuple[int, int]:
     return mods, vk
 
 
+
 # --------------------------------------------------------------------------- #
 # Linux / X11 — the machine this grew up on
 # --------------------------------------------------------------------------- #
@@ -586,6 +587,7 @@ class _Win32:
     # ---- hotkeys ----------------------------------------------------------- #
     WM_DESTROY, WM_CLOSE, WM_HOTKEY = 0x0002, 0x0010, 0x0312
     WM_AGENT_OWNS = 0x8001              # WM_APP + 1: "is (mods << 16 | vk) yours?"
+    WM_AGENT_PRESS = 0x8002             # WM_APP + 2: "(mods << 16 | vk) was pressed"
     MOD_NOREPEAT = 0x4000               # a held key fires once, not at the repeat rate
 
     def vk_for_char(self, char: str) -> int:
@@ -607,12 +609,12 @@ class _Win32:
     def agent_window(self, class_name: str) -> int:
         return self.user32.FindWindowW(class_name, None) or 0
 
-    def agent_owns(self, hwnd: int, mods: int, vk: int) -> bool | None:
-        """Ask a running agent whether it holds the combination; None when
-        it does not answer."""
+    def agent_ask(self, hwnd: int, message: int, mods: int, vk: int) -> bool | None:
+        """Send a running agent WM_AGENT_OWNS or WM_AGENT_PRESS about a
+        combination; its yes or no, or None when it does not answer."""
         reply = self.ctypes.c_size_t(0)
         sent = self.user32.SendMessageTimeoutW(
-            hwnd, self.WM_AGENT_OWNS, (mods << 16) | vk, 0,
+            hwnd, message, (mods << 16) | vk, 0,
             0x2, 1000, self.ctypes.byref(reply))            # SMTO_ABORTIFHUNG
         return bool(reply.value) if sent else None
 
@@ -627,8 +629,13 @@ class _Win32:
         The window is never shown: it is where WM_HOTKEY arrives, and what
         other rcm processes find by its class to ask or stop the agent.
         `fired` runs on this thread, between messages, so it must return at
-        once. A combination Windows refuses is simply not held; agent_owns
+        once. A combination Windows refuses is simply not held; WM_AGENT_OWNS
         says so.
+
+        WM_AGENT_PRESS is the other way in: a program that saw the key first
+        (AutoHotkey's keyboard hook, ahead of a Radmin that would swallow
+        it) says which combination was pressed, and it counts as a press
+        whether or not Windows let this window hold it.
         """
         ctypes, u = self.ctypes, self.user32
         owned: set[tuple[int, int]] = set()
@@ -639,6 +646,12 @@ class _Win32:
                 return 0
             if message == self.WM_AGENT_OWNS:
                 return int((wparam >> 16, wparam & 0xFFFF) in owned)
+            if message == self.WM_AGENT_PRESS:
+                combo = (wparam >> 16, wparam & 0xFFFF)
+                if combo not in combos:
+                    return 0
+                fired(combos.index(combo))
+                return 1
             if message == self.WM_DESTROY:
                 u.PostQuitMessage(0)
                 return 0
@@ -999,7 +1012,22 @@ class WindowsNative:
         agent, or one that does not answer."""
         w32 = self._win32()
         hwnd = w32.agent_window(self._AGENT_CLASS)
-        return w32.agent_owns(hwnd, mods, vk) if hwnd else None
+        return w32.agent_ask(hwnd, w32.WM_AGENT_OWNS, mods, vk) if hwnd else None
+
+    def hotkey_press_address(self) -> tuple[str, int]:
+        """(window class, message number): where another program tells the
+        agent that a combination was pressed, wParam = modifiers << 16 | key."""
+        return self._AGENT_CLASS, _Win32.WM_AGENT_PRESS
+
+    def command_line(self, argv: list[str]) -> str:
+        """argv as one command line that Explorer, or AutoHotkey, can start.
+
+        Paths are spelled Windows' way: MSYS2's Python, started from its own
+        shell, writes them with "/" -- pathlib included, so it is no help.
+        """
+        return subprocess.list2cmdline(
+            part.replace("/", "\\") if os.path.isabs(part) else part
+            for part in argv)
 
     def hotkey_agent_stop(self, timeout: float = 5.0) -> bool:
         """Close the running agent; True once it is gone (or was not there).
@@ -1032,13 +1060,8 @@ class WindowsNative:
         with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, self._RUN_KEY, 0,
                                 winreg.KEY_SET_VALUE) as key:
             if argv:
-                # Explorer reads this, so paths are spelled its way. MSYS2's
-                # Python, started from its own shell, writes them with "/" --
-                # pathlib included, so it is no help here.
-                command = subprocess.list2cmdline(
-                    part.replace("/", "\\") if os.path.isabs(part) else part
-                    for part in argv)
-                winreg.SetValueEx(key, self._RUN_VALUE, 0, winreg.REG_SZ, command)
+                winreg.SetValueEx(key, self._RUN_VALUE, 0, winreg.REG_SZ,
+                                  self.command_line(argv))
                 return
             try:
                 winreg.DeleteValue(key, self._RUN_VALUE)

@@ -52,13 +52,27 @@ $size = (Get-ChildItem -Recurse -File $out | Measure-Object Length -Sum).Sum / 1
 
 if ($InstallTo) {
     $target = (Resolve-Path $InstallTo).Path
-    $running = Get-Process -Name $name, "rcm" -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -and $_.Path.StartsWith($target, "OrdinalIgnoreCase") }
-    if ($running) { throw "$name is running from $target -- close it first" }
+    $running = @(Get-Process -Name $name, "rcm" -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -and $_.Path.StartsWith($target, "OrdinalIgnoreCase") })
+    # The hotkey agent (`rcm agent`: the system-wide shortcuts) is this same
+    # .exe and keeps runtime\ open. It holds nothing but the keys, so it is
+    # stopped for the copy and started again by the new build. A manager
+    # window is yours to close.
+    $agents = @($running | Where-Object {
+        (Get-CimInstance Win32_Process -Filter "ProcessId = $($_.Id)").CommandLine -match '\sagent\s*$' })
+    if ($running.Count -gt $agents.Count) { throw "$name is running from $target -- close it first" }
+    foreach ($agent in $agents) {
+        Stop-Process -Id $agent.Id -Force
+        $agent.WaitForExit(10000) | Out-Null
+    }
     # A stale runtime\ would mix two builds' DLLs, so it is replaced whole.
     $runtime = Join-Path $target "runtime"
     if (Test-Path $runtime) { Remove-Item -Recurse -Force $runtime }
     Copy-Item -Recurse (Join-Path $out "runtime") $runtime
     Copy-Item -Force (Join-Path $out "$name.exe"), (Join-Path $out "rcm.exe") $target
     "installed into $target"
+    if ($agents) {
+        "the hotkey agent was running: starting it again"
+        & (Join-Path $target "rcm.exe") shortcuts install
+    }
 }
