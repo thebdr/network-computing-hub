@@ -3240,12 +3240,15 @@ def binding_label(binding: str) -> str:
     if not binding:
         return ""
     mods = re.findall(r"<([^>]+)>", binding)
+    return "+".join([m.replace("Primary", "Ctrl").replace("Super", PLATFORM.super_name)
+                     for m in mods] + [key_cap(binding)])
+
+
+def key_cap(binding: str) -> str:
+    """The key of '<Super><Alt>w' as its cap reads: 'W'."""
     key = re.sub(r"<[^>]+>", "", binding)
     # A lone letter reads as a key cap, not a character: Super+W, not Super+w.
-    if len(key) == 1 and key.isalpha():
-        key = key.upper()
-    return "+".join([m.replace("Primary", "Ctrl").replace("Super", PLATFORM.super_name)
-                     for m in mods] + [key])
+    return key.upper() if len(key) == 1 and key.isalpha() else key
 
 
 def shortcut_actions() -> list[tuple[str, str, list[str], str]]:
@@ -3286,15 +3289,20 @@ def shortcut_specs() -> list[tuple[str, str, str, str]]:
 TAKEN = "is taken by Windows or another program -- pick another combination"
 
 
-def agent_argv() -> list[str]:
-    """The command that runs the hotkey agent, with no console window: the
-    windowed .exe, or pythonw where this is Python."""
+def quiet_argv() -> list[str]:
+    """The command that runs rcm with no console window, for a key to
+    start: the windowed .exe, or pythonw where this is Python."""
     if FROZEN:
         windowed = APP / "NetworkComputingHub.exe"
-        return [str(windowed if windowed.is_file() else sys.executable), "agent"]
+        return [str(windowed if windowed.is_file() else sys.executable)]
     quiet = Path(sys.executable).with_name("pythonw.exe")
     return [str(quiet if quiet.is_file() else sys.executable),
-            str(Path(__file__).resolve()), "agent"]
+            str(Path(__file__).resolve())]
+
+
+def agent_argv() -> list[str]:
+    """The command that runs the hotkey agent."""
+    return quiet_argv() + ["agent"]
 
 
 def hotkey_plan() -> tuple[list[tuple[list[str], str, tuple[int, int]]], list[str]]:
@@ -3320,14 +3328,28 @@ def hotkey_plan() -> tuple[list[tuple[list[str], str, tuple[int, int]]], list[st
 
 
 def agent_install(wait_seconds: float = 15.0) -> tuple[int, list[str]]:
-    """(Re)start the agent on the current shortcuts.conf: (combinations it
-    holds, warnings). It is also set to start at logon -- or, with nothing
-    left to hold, not to run at all."""
+    """Put the current shortcuts.conf in force: (combinations held,
+    warnings).
+
+    Held by the agent, (re)started and set to start at logon -- or, with
+    nothing left to hold, not to run at all. Where the AutoHotkey script
+    exists it holds them instead: it is written again, and no agent runs.
+    """
     # The old agent goes first: what it holds would look taken to the check
     # below, and it reads shortcuts.conf only when it starts.
     if not PLATFORM.hotkey_agent_stop():
         raise PlatformError("the running hotkey agent did not stop; end "
                             "it from Task Manager and install again")
+    if AHK_SCRIPT.is_file():
+        # AutoHotkey's hook takes a key before Windows gets as far as an
+        # agent's hotkeys: beside the script an agent would hold them for
+        # nothing.
+        _dest, count, warnings = write_ahk_script()
+        try:
+            PLATFORM.hotkey_autostart(None)
+        except OSError as problem:
+            warnings.append(f"the agent still starts at logon: {problem}")
+        return count, warnings
     plan, warnings = hotkey_plan()
     free = 0
     for _args, binding, combo in plan:
@@ -3335,16 +3357,11 @@ def agent_install(wait_seconds: float = 15.0) -> tuple[int, list[str]]:
             free += 1
         else:
             warnings.append(f"{binding_label(binding)} {TAKEN}")
-    # AutoHotkey, where its script is in use, takes the keys itself and
-    # hands them over: the agent is wanted even holding none of them.
-    handed = bool(plan) and AHK_SCRIPT.is_file()
-    if handed:
-        write_ahk_script()
     try:
-        PLATFORM.hotkey_autostart(agent_argv() if free or handed else None)
+        PLATFORM.hotkey_autostart(agent_argv() if free else None)
     except OSError as problem:
         warnings.append(f"not set to start at logon: {problem}")
-    if not (free or handed):
+    if not free:
         return 0, warnings
     spawn_detached(agent_argv())
     deadline = time.time() + wait_seconds
@@ -3359,8 +3376,8 @@ def agent_install(wait_seconds: float = 15.0) -> tuple[int, list[str]]:
 
 
 def agent_remove() -> int:
-    """Stop the agent and its start at logon; how many keys it was holding.
-    An AutoHotkey script written from them is left holding none."""
+    """Stop the agent and its start at logon, and leave an AutoHotkey
+    script holding no keys; how many keys were held."""
     held = sum(1 for _args, _binding, combo in hotkey_plan()[0]
                if PLATFORM.hotkey_agent_owns(*combo))
     if not PLATFORM.hotkey_agent_stop():
@@ -3368,8 +3385,63 @@ def agent_remove() -> int:
                             "it from Task Manager")
     PLATFORM.hotkey_autostart(None)
     if AHK_SCRIPT.is_file():
+        held = max(held, ahk_keys_held(AHK_SCRIPT))
         write_ahk_script(keys=False)
     return held
+
+
+def switcher_entries() -> list[tuple]:
+    """What the switcher shows: ("live", Session) for every session with a
+    window, then ("target", sel, binding) for every connection with a key
+    of its own that is not among them."""
+    live = [s for s in sessions() if s.window]
+    running = {s.label for s in live}
+    entries: list[tuple] = [("live", s) for s in live]
+    for sel, binding in session_bindings().items():
+        if sel not in running and find(sel):
+            entries.append(("target", sel, binding))
+    return entries
+
+
+CARD_COLOUR = "5A6470"      # a protocol with no colour of its own
+
+
+def switcher_cards() -> list[tuple[str, ...]]:
+    """switcher_entries() for a switcher that is not this program -- the
+    AutoHotkey script: per card its kind (live or target), connection,
+    protocol, the protocol's colour as RRGGBB, host, key, window handle,
+    and the command that goes there."""
+    try:
+        registry = load_protocols()
+    except ConfigError:
+        registry = {}
+    by_label = {p.label: p for p in registry.values()}
+    keys = session_bindings()
+    cards: list[tuple[str, ...]] = []
+    for entry in switcher_entries():
+        if entry[0] == "live":
+            session = entry[1]
+            sel, host, window = session.label, session.host, session.window
+            proto, label = by_label.get(session.proto), session.proto
+        else:
+            sel, host, window = entry[1], "", ""
+            pid = find(sel).default_protocol
+            proto = registry.get(pid)
+            label = proto.label if proto else pid or "?"
+        colour = proto.color if proto else ""
+        cards.append((entry[0], sel, label,
+                      colour[1:].upper() if re.fullmatch(r"#[0-9a-fA-F]{6}", colour)
+                      else CARD_COLOUR,
+                      host, binding_label(keys.get(sel, "")), window,
+                      PLATFORM.command_line(quiet_argv() + ["goto", sel])))
+    return cards
+
+
+def cards_text() -> str:
+    """switcher_cards(), a line each, tab between the fields."""
+    return "".join("\t".join(re.sub(r"[\t\r\n]+", " ", str(field))
+                             for field in card) + "\n"
+                   for card in switcher_cards())
 
 
 def ahk_quote(text: str) -> str:
@@ -3382,18 +3454,375 @@ def ahk_quote(text: str) -> str:
             + "'")
 
 
+def ahk_keys_held(script: Path) -> int:
+    """How many keys an AutoHotkey script written here holds."""
+    try:
+        text = script.read_text(encoding="utf-8")
+    except OSError:
+        return 0
+    return len(re.findall(r"^\*\w+::(?:Rcm|SwitchSession)\(", text, re.MULTILINE))
+
+
+# The keys AutoHotkey has to be given by name. By virtual key it takes the
+# number pad's: `vk27` is the 6 there with NumLock off, and the arrow, which
+# has the same virtual key, went past it -- measured, with the real one.
+AHK_KEY_NAMES = {0x21: "PgUp", 0x22: "PgDn", 0x23: "End", 0x24: "Home",
+                 0x25: "Left", 0x26: "Up", 0x27: "Right", 0x28: "Down",
+                 0x2D: "Insert", 0x2E: "Delete"}
+
+
+def ahk_key(vk: int) -> str:
+    """A virtual key as AutoHotkey names it in a hotkey."""
+    return AHK_KEY_NAMES.get(vk, f"vk{vk:02X}")
+
+
+# What a key does while the switcher's cards are up, unless next or previous
+# is bound to that key: (virtual key, the call, a word where it wants one).
+AHK_CARD_KEYS = ((0x09, "Step(Down(0x10) ? -1 : 1)", "    ; Tab, back with Shift"),
+                 (0x27, "Step(1)", ""), (0x28, "Step(1)", ""),
+                 (0x25, "Step(-1)", ""), (0x26, "Step(-1)", ""),
+                 (0x0D, "Commit()", "    ; Enter"),
+                 (0x1B, "Cancel()", "    ; Escape"))
+
+# The script below its keys: the same for every shortcuts.conf.
+AHK_FUNCTIONS = r"""
+; Whether exactly these of Alt 1, Ctrl 2, Shift 4, Win 8 are down, asked
+; of Windows at each press. AutoHotkey's own count of them starts again
+; from none whenever its hook is put back in (see below), which is in
+; the middle of Alt held and W tapped twice.
+Held(modifiers) {
+    if Down(0x12) != ((modifiers & 1) != 0)
+        return false
+    if Down(0x11) != ((modifiers & 2) != 0)
+        return false
+    if Down(0x10) != ((modifiers & 4) != 0)
+        return false
+    return (Down(0x5B) || Down(0x5C)) = ((modifiers & 8) != 0)
+}
+
+; Whether any of them still is: that is what keeps the cards up.
+StillHeld(modifiers) {
+    return ((modifiers & 1) && Down(0x12)) || ((modifiers & 2) && Down(0x11))
+        || ((modifiers & 4) && Down(0x10))
+        || ((modifiers & 8) && (Down(0x5B) || Down(0x5C)))
+}
+
+Down(key) {
+    return DllCall("GetAsyncKeyState", "Int", key, "Short") < 0
+}
+
+; Alt or Win let go with nothing typed opens the window's menu or the
+; Start menu, and the key itself never reaches Windows: type a blank.
+Blank(modifiers) {
+    if modifiers & 9
+        Send("{Blind}{vkE8}")
+}
+
+; A key with a command of its own: rcm does it.
+Rcm(modifiers, command) {
+    Blank(modifiers)
+    Cancel()
+    Start(command)
+}
+
+Start(command) {
+    try {
+        Run(command)
+        return
+    }
+    Say("rcm did not start:`n" command)
+}
+
+Say(words) {
+    ToolTip(words)
+    SetTimer(() => ToolTip(), -3000)
+}
+
+; Next or previous. rcm is asked what there is to switch between, and what
+; it answers meets one of two things: the keys let go already -- a tap --
+; which goes straight to the session, or the keys still held, which get
+; the cards. Taps made while waiting for the answer are counted.
+SwitchSession(modifiers, delta) {
+    Blank(modifiers)
+    if Switcher.waiting && A_TickCount - Switcher.since < 10000 {
+        Switcher.steps += delta
+        return
+    }
+    Switcher.modifiers := modifiers
+    Switcher.steps := delta
+    Switcher.file := A_Temp "\rcm-cards-" ProcessExist() ".tsv"
+    try FileDelete(Switcher.file)
+    asked := 0
+    try {
+        Run(RCM_CARDS ' "' Switcher.file '"', , "Hide", &asked)
+    } catch {
+        Say("rcm did not start:`n" RCM_CARDS)
+        return
+    }
+    Switcher.asked := asked
+    Switcher.since := A_TickCount
+    Switcher.waiting := true
+    SetTimer(CardsArrive, 15)
+}
+
+CardsArrive() {
+    if !FileExist(Switcher.file) {
+        running := Switcher.asked ? ProcessExist(Switcher.asked) : true
+        if running && A_TickCount - Switcher.since < 8000
+            return
+        ; It may have written the file and gone between those two looks.
+        if !FileExist(Switcher.file) {
+            SetTimer(CardsArrive, 0)
+            Switcher.waiting := false
+            Say("rcm did not say which sessions are live")
+            return
+        }
+    }
+    SetTimer(CardsArrive, 0)
+    Switcher.waiting := false
+    listed := ""
+    try listed := FileRead(Switcher.file, "UTF-8")
+    try FileDelete(Switcher.file)
+    cards := [], live := []
+    for line in StrSplit(listed, "`n", "`r") {
+        field := StrSplit(line, "`t")
+        if field.Length >= 2 && field[1] = "error" {
+            Say(field[2])
+            return
+        }
+        if field.Length < 8
+            continue
+        cards.Push({live: field[1] = "live", name: field[2], protocol: field[3],
+            colour: field[4], host: field[5], key: field[6],
+            window: IsInteger(field[7]) ? Integer(field[7]) : 0,
+            command: field[8]})
+        if field[1] = "live"
+            live.Push(cards.Length)
+    }
+    if !cards.Length {
+        Say("No sessions, and no connection has a key of its own")
+        return
+    }
+    ; From the session in front, as `rcm next` goes; with none of them in
+    ; front, next starts at the first and previous at the last.
+    front := WinExist("A"), here := Switcher.steps > 0 ? -1 : 0
+    for place, position in live
+        if cards[position].window = front
+            here := place - 1
+    chosen := -1
+    if live.Length
+        chosen := Mod(Mod(here + Switcher.steps, live.Length) + live.Length, live.Length)
+    holding := StillHeld(Switcher.modifiers)
+    if chosen >= 0 && (!holding || cards.Length = 1) {
+        Go(cards[live[chosen + 1]])
+        return
+    }
+    if !holding {
+        Say("No active sessions to switch to")
+        return
+    }
+    ShowCards(cards, live, chosen)
+}
+
+; The cards: every live session, then every connection with a key of its
+; own that is not running. Never the active window -- the viewer in front
+; keeps the keyboard, and has nothing to get back when the cards go -- so
+; the keys that move the choice are hotkeys, above, not this window's.
+ShowCards(cards, live, chosen) {
+    static CARD_WIDE := 250, CARD_HIGH := 76, GAP := 8, EDGE := 14, FIRST_ROW := 42
+    columns := Max(2, Min(3, cards.Length))
+    across := columns * CARD_WIDE + (columns - 1) * GAP
+    window := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x08000000")
+    window.BackColor := "1C1C1E"
+    window.SetFont("s9", "Segoe UI")
+    window.AddText(Format("x{} y{} w{} h20 0x80 c9AA0A6", EDGE, EDGE, across // 2),
+        "Sessions — " live.Length " live · " cards.Length " targets")
+    window.AddText(Format("x{} y{} w{} h20 Right 0x80 c9AA0A6", EDGE + across // 2, EDGE,
+        across - across // 2), "release " ModifierNames(Switcher.modifiers) " to switch")
+    lit := chosen >= 0 ? live[chosen + 1] : 0
+    tiles := []
+    for position, card in cards {
+        x := EDGE + Mod(position - 1, columns) * (CARD_WIDE + GAP)
+        y := FIRST_ROW + ((position - 1) // columns) * (CARD_HIGH + GAP)
+        ground := position = lit ? "2B6CB0" : "2A2A2E"
+        ; A card is tiles side by side, none over another, so each paints
+        ; its own ground and none has to be drawn again for the one under it.
+        parts := [window.AddText(Format("x{} y{} w10 h{} Background{}", x, y, CARD_HIGH, ground)),
+            window.AddText(Format("x{} y{} w{} h9 Background{}", x + 10, y, CARD_WIDE - 10, ground))]
+        ; The chosen card's badge is the other way round, light with the
+        ; colour as its letters: RDP's own blue is the blue of the choice.
+        tint := card.live ? card.colour : Dim(card.colour)
+        badge := window.AddText(Format("x{} y{} w58 h20 Center 0x280 c{} Background{}",
+            x + 10, y + 9, position = lit ? tint : "FFFFFF", position = lit ? "D7E3F2" : tint),
+            card.protocol)
+        window.SetFont("s10 bold")
+        parts.Push(window.AddText(Format("x{} y{} w{} h20 0x4280 c{} Background{}",
+            x + 68, y + 9, CARD_WIDE - 68, card.live ? "FFFFFF" : "A9A9AE", ground),
+            "  " card.name))
+        window.SetFont("s9 norm")
+        host := window.AddText(Format("x{} y{} w{} h20 0x4280 c{} Background{}",
+            x + 10, y + 29, CARD_WIDE - 10, position = lit ? "D7E3F2" : "9AA0A6", ground),
+            card.live ? card.host : "not running — connects")
+        parts.Push(host)
+        parts.Push(window.AddText(Format("x{} y{} w{} h{} 0x4080 c8FD6B4 Background{}",
+            x + 10, y + 49, CARD_WIDE - 10, CARD_HIGH - 49, ground), card.key))
+        for part in parts
+            part.OnEvent("Click", Pick.Bind(position))
+        badge.OnEvent("Click", Pick.Bind(position))
+        tiles.Push({ground: ground, parts: parts, host: host, badge: badge, tint: tint})
+    }
+    below := FIRST_ROW + Ceil(cards.Length / columns) * (CARD_HIGH + GAP)
+    ; No height given: as many lines as the keys need at this width.
+    foot := window.AddText(Format("x{} y{} w{} 0x80 c9AA0A6", EDGE, below, across), FOOTER)
+    foot.GetPos(, , , &footHigh)
+    window.Show(Format("Hide w{} h{}", across + 2 * EDGE, below + footHigh + EDGE))
+    ; On the screen the window in front is on: that is where you are looking.
+    WinGetPos(, , &pixelsWide, &pixelsHigh, window)
+    fromLeft := 0, fromTop := 0, toRight := A_ScreenWidth, toBottom := A_ScreenHeight
+    try {
+        WinGetPos(&x, &y, &w, &h, "A")
+        Loop MonitorGetCount() {
+            MonitorGetWorkArea(A_Index, &l, &t, &r, &b)
+            if x + w // 2 >= l && x + w // 2 < r && y + h // 2 >= t && y + h // 2 < b
+                fromLeft := l, fromTop := t, toRight := r, toBottom := b
+        }
+    }
+    WinMove(fromLeft + (toRight - fromLeft - pixelsWide) // 2,
+        fromTop + (toBottom - fromTop - pixelsHigh) // 2, , , window)
+    ; Rounded corners where Windows has them (11): 33 is the corner
+    ; preference, 2 is round.
+    try DllCall("dwmapi\DwmSetWindowAttribute", "Ptr", window.Hwnd, "UInt", 33, "Int*", 2, "UInt", 4)
+    Switcher.cards := cards, Switcher.live := live, Switcher.chosen := chosen
+    Switcher.tiles := tiles, Switcher.window := window, Switcher.since := A_TickCount
+    window.Show("NoActivate")
+    Switcher.up := true
+    SetTimer(WatchModifiers, 30)
+}
+
+; Move the choice among the live sessions; the others are for clicking.
+Step(delta) {
+    Blank(Switcher.modifiers)
+    count := Switcher.live.Length
+    if !count
+        return
+    Switcher.chosen := Mod(Mod(Switcher.chosen + delta, count) + count, count)
+    lit := Switcher.live[Switcher.chosen + 1]
+    for position, tile in Switcher.tiles {
+        ground := position = lit ? "2B6CB0" : "2A2A2E"
+        if tile.ground = ground
+            continue
+        tile.ground := ground
+        tile.host.Opt(position = lit ? "cD7E3F2" : "c9AA0A6")   ; grey is lost on the blue
+        tile.badge.Opt(position = lit ? "c" tile.tint " BackgroundD7E3F2"
+            : "cFFFFFF Background" tile.tint)
+        tile.badge.Redraw()
+        for part in tile.parts {
+            part.Opt("Background" ground)
+            part.Redraw()
+        }
+    }
+}
+
+Pick(position, *) {
+    Commit(position)
+}
+
+; Take the cards down and go where the choice is. No choice -- nothing
+; live, and no card clicked -- goes nowhere.
+Commit(position := 0) {
+    if !Switcher.up
+        return
+    if !position && Switcher.chosen >= 0
+        position := Switcher.live[Switcher.chosen + 1]
+    card := position ? Switcher.cards[position] : 0
+    Cancel()
+    if card
+        Go(card)
+}
+
+Cancel() {
+    SetTimer(WatchModifiers, 0)
+    Switcher.up := false
+    if Switcher.window
+        Switcher.window.Destroy()
+    Switcher.window := 0, Switcher.tiles := [], Switcher.cards := [], Switcher.live := []
+}
+
+; A live session's own window is brought forward from here: rcm said which
+; it is, and starting rcm again for it would be felt on every switch.
+; Anything else is rcm's to do -- connect, or find a session that moved.
+Go(card) {
+    if card.live && card.window && WinExist(card.window) {
+        try WinActivate(card.window)
+        return
+    }
+    Start(card.command)
+}
+
+; Letting go of the keys is the choice, as with Alt+Tab.
+WatchModifiers() {
+    if !Switcher.up
+        return
+    if !StillHeld(Switcher.modifiers)
+        Commit()
+    else if A_TickCount - Switcher.since > 20000
+        Cancel()    ; never left on top of everything
+}
+
+ModifierNames(modifiers) {
+    names := ""
+    for pair in [[2, "Ctrl"], [1, "Alt"], [4, "Shift"], [8, "Win"]]
+        if modifiers & pair[1]
+            names .= (names = "" ? "" : "+") pair[2]
+    return names
+}
+
+; A card that is not running is drawn fainter: its colour, most of the
+; way to the card's own.
+Dim(colour) {
+    faint := ""
+    for place, ground in [0x2A, 0x2A, 0x2E]
+        faint .= Format("{:02X}", Round(Integer("0x" SubStr(colour, place * 2 - 1, 2)) * 0.62 + ground * 0.38))
+    return faint
+}
+
+; Hooks are called newest first, and a program that keeps the keyboard
+; puts its own in when it takes it. So ours goes in again a moment after
+; any window comes to the front, and once more for a program slow about it.
+WindowCameForward(hook, event, hwnd, object, child, thread, time) {
+    SetTimer(StayFirst, -150)
+    SetTimer(StayFirstLate, -700)
+}
+
+StayFirst() {
+    InstallKeybdHook(true, true)
+}
+
+StayFirstLate() {
+    InstallKeybdHook(true, true)
+}
+
+ReloadWhenRewritten() {
+    static written := FileGetTime(A_ScriptFullPath)
+    if FileGetTime(A_ScriptFullPath) != written
+        Reload
+}
+"""
+
+
 def ahk_script(keys: bool = True) -> tuple[str, int, list[str]]:
     """shortcuts.conf as an AutoHotkey v2 script: (its text, how many keys
     it holds, what could not be one and why). keys=False: holding none.
 
-    For the programs RegisterHotKey cannot get ahead of. A remote-control
-    viewer -- Radmin, a full-screen RDP session -- installs a keyboard hook
-    and sends every key to the other PC, so Windows never gets as far as
-    the agent's hotkeys. AutoHotkey's own hook, put in again after each
-    change of foreground window, is called before theirs. It does not act
-    itself: it tells the agent which combination was pressed
-    (PLATFORM.hotkey_press_address), so a press costs nothing more than it
-    does without AutoHotkey; only with no agent running does it start rcm.
+    The script is the whole keyboard side on Windows. It takes each key
+    with AutoHotkey's hook, which is called before the hook of a
+    remote-control viewer -- Radmin, a full-screen RDP session -- where
+    RegisterHotKey, the agent's way, is only looked at after it. It draws
+    the switcher's cards itself. And it reaches rcm through its command
+    line alone: `rcm cards` for what to show, `rcm goto`, `focus` and
+    `workspace` for what a key does. The one thing it does in rcm's place
+    is bring a live session's window forward, having been told which:
+    starting rcm for that costs its start-up time on every switch.
 
     Three things in the script were measured against a stand-in viewer, not
     assumed. Polling the foreground window lost the race with the viewer's
@@ -3404,8 +3833,21 @@ def ahk_script(keys: bool = True) -> tuple[str, int, list[str]]:
     comment even inside a quoted string.
     """
     plan, problems = hotkey_plan() if keys else ([], [])
-    agent_class, press = PLATFORM.hotkey_press_address()
     labels = {tuple(args): name for _id, name, args, _b in shortcut_actions()}
+    runner = quiet_argv()
+    direction = {("next",): 1, ("prev",): -1}
+    stepping: dict[int, dict[int, int]] = {}    # key -> {direction: modifiers}
+    caps: dict[int, str] = {}
+    for args, binding, (mods, vk) in plan:
+        way = direction.get(tuple(args))
+        if way:
+            stepping.setdefault(vk, {})[way] = mods
+            caps[way] = key_cap(binding)
+    footer = " · ".join(
+        [f"{caps[way]} {word}" for way, word in ((1, "next"), (-1, "previous"))
+         if way in caps]
+        + ["Tab and the arrows move", "Enter switches", "Esc cancels",
+           "click a card to pick it"])
     lines = [
         "; Written by `rcm shortcuts ahk` from shortcuts.conf -- do not edit.",
         "; Change a key in the manager, or in shortcuts.conf and then run",
@@ -3414,13 +3856,18 @@ def ahk_script(keys: bool = True) -> tuple[str, int, list[str]]:
         ";",
         "; AutoHotkey takes each key with its keyboard hook, which sees a key",
         "; before any program does -- also before the ones that keep the",
-        "; keyboard to themselves, like Radmin or a full-screen RDP session,",
-        "; where rcm's own agent never gets it. The press is handed to that",
-        "; agent; with none running, rcm is started for it instead.",
+        "; keyboard to themselves, like Radmin or a full-screen RDP session.",
+        "; Next and previous put up the switcher's cards, drawn here from what",
+        "; `rcm cards` says is live; every other key starts rcm with its command.",
         "#Requires AutoHotkey v2.0",
         "#SingleInstance Force",
         "#UseHook",
         "DetectHiddenWindows true",
+        f"RCM_CARDS := {ahk_quote(PLATFORM.command_line(runner + ['cards']))}",
+        f"FOOTER := {ahk_quote(footer)}",
+        "Switcher := {up: false, waiting: false, asked: 0, since: 0, file: '',",
+        "    modifiers: 0, steps: 0, cards: [], live: [], chosen: -1, tiles: [],",
+        "    window: 0}",
         "SetTimer(ReloadWhenRewritten, 2000)",
         "; 3 is EVENT_SYSTEM_FOREGROUND: another window came to the front.",
         'DllCall("SetWinEventHook", "UInt", 3, "UInt", 3, "Ptr", 0, "Ptr", '
@@ -3428,72 +3875,28 @@ def ahk_script(keys: bool = True) -> tuple[str, int, list[str]]:
         '"UInt", 0, "Ptr")',
         "",
     ]
+    if stepping:
+        # First, so that with the cards up these win over the keys below.
+        lines.append("#HotIf Switcher.up")
+        for vk, ways in stepping.items():
+            how = (f"Held({ways[-1]:#x}) ? -1 : 1" if len(ways) == 2
+                   else str(next(iter(ways))))
+            lines.append(f"*{ahk_key(vk)}::Step({how})")
+        lines += [f"*{ahk_key(vk)}::{call}{word}"
+                  for vk, call, word in AHK_CARD_KEYS if vk not in stepping]
     for args, binding, (mods, vk) in plan:
-        command = PLATFORM.command_line(agent_argv()[:-1] + args)
+        way = direction.get(tuple(args))
+        does = (f"SwitchSession({mods:#x}, {way})" if way else
+                f"Rcm({mods:#x}, {ahk_quote(PLATFORM.command_line(runner + args))})")
         lines += [f"#HotIf Held({mods:#x})",
-                  f"*vk{vk:02X}::Press({(mods << 16) | vk:#x}, {ahk_quote(command)})"
+                  f"*{ahk_key(vk)}::{does}"
                   f"    ; {binding_label(binding)}  {labels[tuple(args)]}"]
     if not plan:
         lines.append("; No keys: " + ("none is bound in shortcuts.conf." if keys else
                                       "they were removed with `rcm shortcuts remove`."))
     lines += [f"; left out: {problem}" for problem in problems]
-    lines += [
-        "#HotIf",
-        "",
-        "; Whether exactly these of Alt 1, Ctrl 2, Shift 4, Win 8 are down, asked",
-        "; of Windows at each press. AutoHotkey's own count of them starts again",
-        "; from none whenever its hook is put back in (see below), which is in",
-        "; the middle of Alt held and W tapped twice.",
-        "Held(modifiers) {",
-        "    if Down(0x12) != ((modifiers & 1) != 0)",
-        "        return false",
-        "    if Down(0x11) != ((modifiers & 2) != 0)",
-        "        return false",
-        "    if Down(0x10) != ((modifiers & 4) != 0)",
-        "        return false",
-        "    return (Down(0x5B) || Down(0x5C)) = ((modifiers & 8) != 0)",
-        "}",
-        "",
-        "Down(key) {",
-        '    return DllCall("GetAsyncKeyState", "Int", key, "Short") < 0',
-        "}",
-        "",
-        "Press(combination, command) {",
-        "    ; Alt or Win let go with nothing typed opens the window's menu or the",
-        "    ; Start menu, and the key itself never reaches Windows: type a blank.",
-        "    if (combination >> 16) & 9",
-        '        Send("{Blind}{vkE8}")',
-        "    try {",
-        f"        if SendMessage({press:#x}, combination, 0, , "
-        f"{ahk_quote('ahk_class ' + agent_class)})",
-        "            return",
-        "    }",
-        "    Run(command)",
-        "}",
-        "",
-        "; Hooks are called newest first, and such a program puts its own in",
-        "; when it takes the keyboard. So ours goes in again a moment after any",
-        "; window comes to the front, and once more for a program slow about it.",
-        "WindowCameForward(hook, event, hwnd, object, child, thread, time) {",
-        "    SetTimer(StayFirst, -150)",
-        "    SetTimer(StayFirstLate, -700)",
-        "}",
-        "",
-        "StayFirst() {",
-        "    InstallKeybdHook(true, true)",
-        "}",
-        "",
-        "StayFirstLate() {",
-        "    InstallKeybdHook(true, true)",
-        "}",
-        "",
-        "ReloadWhenRewritten() {",
-        "    static written := FileGetTime(A_ScriptFullPath)",
-        "    if FileGetTime(A_ScriptFullPath) != written",
-        "        Reload",
-        "}",
-    ]
-    return "\n".join(lines) + "\n", len(plan), problems
+    lines.append("#HotIf")
+    return "\n".join(lines) + "\n" + AHK_FUNCTIONS, len(plan), problems
 
 
 def write_ahk_script(dest: Path | None = None,
@@ -3550,6 +3953,9 @@ def run_hotkey_agent() -> int:
 def shortcuts_installed() -> bool:
     """Whether anything of ours is registered with the desktop right now."""
     if PLATFORM.hotkey_agent:
+        if AHK_SCRIPT.is_file():
+            return (ahk_keys_held(AHK_SCRIPT) > 0
+                    and PLATFORM.script_running(AHK_SCRIPT))
         return PLATFORM.hotkey_agent_running()
     return any(i.startswith("rcm-") for i in parse_gsettings_list(
         run_gsettings("get", GS_LIST, "custom-list")))
@@ -3571,17 +3977,20 @@ def shortcuts_install() -> tuple[int, list[str]]:
     `rcm shortcuts remove`) stops it. There, Win+letter and Win+digit belong
     to Windows itself — Win+R opens Run instead of reaching the button — so
     hold Ctrl, Alt or Shift as well; a combination something else already
-    holds is named when you save, and the rest still register. Next and
-    previous step straight to the session on Windows; the card grid is
-    Linux's.
+    holds is named when you save, and the rest still register. With the
+    agent, next and previous step straight to the session.
 
     A viewer that keeps the keyboard -- Radmin's remote screen, RDP full
     screen -- sends every key to the other PC before Windows looks at its
-    hotkeys, so with one in front the keys do nothing. `rcm shortcuts ahk`
-    writes rcm-shortcuts.ahk for AutoHotkey v2, which takes the same keys
-    ahead of the viewer and hands each press to the agent. Run it as the
-    viewer runs (as administrator, if it does); after that it follows the
-    keys by itself, written again on every save.
+    hotkeys, so with one in front the agent's keys do nothing. `rcm
+    shortcuts ahk` writes rcm-shortcuts.ahk for AutoHotkey v2, which takes
+    the same keys ahead of the viewer and is the switcher too: hold the
+    keys of next or previous and the cards come up -- live sessions, then
+    the connections with a key of their own that are not running -- tap
+    to move, let go to switch, click a card to pick it. From then on the
+    script holds the keys and no agent runs; it is written again on every
+    save and reloads itself. Run it as the viewer runs (as administrator,
+    if it does). Delete the file to go back to the agent.
     """
     if not PLATFORM.system_shortcuts:
         raise PlatformError("system shortcuts are not available on "
@@ -3768,8 +4177,9 @@ USAGE = """rcm -- remote connection manager
   rcm next | rcm prev            focus the next/previous active session
   rcm goto <sel>                 focus that session, or connect it if it isn't up
   rcm shortcuts list|install|remove   system-wide keys, from shortcuts.conf
-  rcm shortcuts ahk [file]       Windows: the same keys as an AutoHotkey v2 script
-  rcm agent                      Windows: hold those keys (shortcuts install starts it)
+  rcm shortcuts ahk [file]       Windows: the keys and the switcher as an AutoHotkey v2 script
+  rcm cards [file]               Windows: what that switcher shows, a line per card
+  rcm agent                      Windows: hold the keys without AutoHotkey (shortcuts install starts it)
   rcm calibrate <sel> [proto]    open a credential prompt, report it, type nothing
   rcm import <file.csv> [--overwrite] [--dry-run]
   rcm export [file.csv]          default: export/connections.csv
@@ -4253,6 +4663,26 @@ def main(argv: list[str]) -> int:
             active = parse_gsettings_list(run_gsettings("get", GS_LIST, "custom-list"))
             if not specs:
                 print("nothing configured in", SHORTCUTS)
+            if PLATFORM.hotkey_agent and AHK_SCRIPT.is_file():
+                # AutoHotkey holds whatever the script was written with.
+                written = AHK_SCRIPT.read_text(encoding="utf-8")
+                for _id, name, _cmdline, binding in specs:
+                    try:
+                        mods, vk = PLATFORM.hotkey_for(binding)
+                    except ValueError as why:
+                        state = f"cannot be a shortcut: {why}"
+                    else:
+                        held = re.search(rf"^#HotIf Held\({mods:#x}\)\n"
+                                         rf"\*{ahk_key(vk)}::", written, re.MULTILINE)
+                        state = ("in the AutoHotkey script" if held else
+                                 "not in the AutoHotkey script: bound twice, "
+                                 "or changed since it was written")
+                    print(f"  {binding:22} {name:28} [{state}]")
+                running = PLATFORM.script_running(AHK_SCRIPT)
+                print(f"AutoHotkey script: {AHK_SCRIPT}; "
+                      + ("running" if running else
+                         "not running -- start it with AutoHotkey v2"))
+                return 0
             if PLATFORM.hotkey_agent:
                 running = PLATFORM.hotkey_agent_running()
                 for _id, name, _cmdline, binding in specs:
@@ -4271,8 +4701,6 @@ def main(argv: list[str]) -> int:
                 starts = PLATFORM.hotkey_autostart_command()
                 print(f"hotkey agent: {'running' if running else 'not running'}"
                       f"; at logon: {starts or 'not started'}")
-                if AHK_SCRIPT.is_file():
-                    print(f"AutoHotkey script: {AHK_SCRIPT}")
                 return 0
             for _id, name, cmdline, binding in specs:
                 state = "installed" if _id in active else "not installed"
@@ -4288,12 +4716,18 @@ def main(argv: list[str]) -> int:
                 return 1
             for w in warnings:
                 print(f"  warning: {w}")
-            print(f"{n} shortcut(s) registered with {PLATFORM.shortcut_host}")
-            if PLATFORM.hotkey_agent and n:
-                print("held by the hotkey agent, which is running now and "
-                      "starts at every logon")
             if PLATFORM.hotkey_agent and AHK_SCRIPT.is_file():
-                print(f"{AHK_SCRIPT} written again for AutoHotkey")
+                print(f"{n} shortcut(s) written to {AHK_SCRIPT}, which holds "
+                      "them in place of the hotkey agent")
+                print("AutoHotkey is running it and reloads it by itself"
+                      if PLATFORM.script_running(AHK_SCRIPT) else
+                      "AutoHotkey is not running it: start the file with "
+                      "AutoHotkey v2")
+            else:
+                print(f"{n} shortcut(s) registered with {PLATFORM.shortcut_host}")
+                if PLATFORM.hotkey_agent and n:
+                    print("held by the hotkey agent, which is running now and "
+                          "starts at every logon")
             # The .exe runs this file from inside runtime\, under a name
             # nobody can type.
             me = sys.executable if FROZEN else Path(__file__).resolve()
@@ -4313,12 +4747,41 @@ def main(argv: list[str]) -> int:
             print(f"{count} shortcut(s) written to {dest}")
             print("run it with AutoHotkey v2, started the way the programs it "
                   "must get ahead of are\n(as administrator, if they are); "
-                  "it hands each press to the hotkey agent")
+                  "it holds the keys and shows the switcher")
             if dest.resolve() != AHK_SCRIPT.resolve():
                 print(f"only {AHK_SCRIPT} is written again when the keys change")
+            else:
+                # The script has the keys now: an agent beside it would hold
+                # them for nothing.
+                if not PLATFORM.hotkey_agent_stop():
+                    print("  warning: the running hotkey agent did not stop; "
+                          "end it from Task Manager")
+                PLATFORM.hotkey_autostart(None)
+                print("the hotkey agent is not used while this file exists; "
+                      "delete it to go back")
             return 0
         print(f"unknown shortcuts subcommand: {sub}", file=sys.stderr)
         return 2
+
+    if cmd == "cards":
+        if not PLATFORM.hotkey_agent:
+            raise PlatformError("the cards are for the AutoHotkey switcher; "
+                                "here `rcm next` shows them itself")
+        if not rest:
+            print(cards_text(), end="")
+            return 0
+        # Asked for by a script with no console to read: the answer is the
+        # file, whole or not there, and so is the reason there is none.
+        try:
+            text, code = cards_text(), 0
+        except Exception as problem:
+            reason = re.sub(r"\s+", " ", str(problem)) or type(problem).__name__
+            text, code = f"error\t{reason}\n", 1
+        dest = Path(rest[0])
+        tmp = dest.with_name(dest.name + ".tmp")
+        tmp.write_text(text, encoding="utf-8", newline="\n")
+        tmp.replace(dest)
+        return code
 
     if cmd == "agent":
         if not PLATFORM.hotkey_agent:

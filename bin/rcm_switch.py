@@ -330,12 +330,8 @@ def run(delta: int = 1) -> int:
 
     # Live sessions with windows, then every shortcut-bound connection that is
     # not already among them: the design's "every session and every target".
-    sessions = [s for s in rcm.sessions() if s.window]
-    live_labels = {s.label for s in sessions}
-    entries: list = [("live", s) for s in sessions]
-    for sel, binding in rcm.session_bindings().items():
-        if sel not in live_labels and rcm.find(sel):
-            entries.append(("target", sel, binding))
+    entries = rcm.switcher_entries()
+    sessions = [entry[1] for entry in entries if entry[0] == "live"]
     if not entries:
         rcm.notify("No sessions and no shortcut-bound targets")
         return 0

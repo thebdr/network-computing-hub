@@ -31,9 +31,9 @@ client does not provide a credentials management, automate the insertion on a pa
   selection to export it as `.rdp` files, a CSV, or a Radmin phonebook
 
 Linux/X11 (developed on Cinnamon). On Windows the command line, the manager and the
-system-wide shortcuts run — as a self-contained `.exe`, or under Python — without the
-switcher grid or monitor placement yet; see [Windows](#windows) and the
-[Roadmap](#roadmap).
+system-wide shortcuts run — as a self-contained `.exe`, or under Python — with the
+switcher drawn by an AutoHotkey script, and without monitor placement yet; see
+[Windows](#windows) and the [Roadmap](#roadmap).
 
 ---
 
@@ -125,11 +125,11 @@ The default launchers in `protocols.conf` are Linux clients. Set `default = msts
 Credential typing works as it does on Linux, so Radmin gets its password typed into
 its prompt, and 👁 Focus raises a live session's window — the one its own process owns,
 so an Explorer window open on `\\host\c$` is never mistaken for it. System-wide
-shortcuts work too, held by a small background agent: see
-[Keyboard shortcuts](#on-windows). Not on Windows yet, and each says so rather than
-failing: the switcher's card grid (the keys step straight to the next session),
-workspace monitor placement, and the icon and `.desktop` installers. These belong to
-the tray agent phase on the [Roadmap](#roadmap).
+shortcuts work too, held by a small background agent or by an AutoHotkey script that
+is also the switcher: see [Keyboard shortcuts](#on-windows). Not on Windows yet, and
+each says so rather than failing: workspace monitor placement, and the icon and
+`.desktop` installers. These belong to the tray agent phase on the
+[Roadmap](#roadmap).
 
 ## Quick start
 
@@ -567,34 +567,58 @@ combinations once. `Ctrl+Alt` alone is AltGr on many keyboards, so `Ctrl+Alt+Q` 
 shortcut would swallow whatever AltGr+Q types. A key that types needs Ctrl, Alt or
 Win with it; only F1–F24, Pause, Print and Scroll Lock may stand alone.
 
-There is no card grid here yet: next and previous step straight to the session, and a
-press that can do nothing ("no active sessions to focus", a connection that no longer
+The agent has no cards: next and previous step straight to the session, and a press
+that can do nothing ("no active sessions to focus", a connection that no longer
 exists) says so in a message box, since the agent has no window or console of its own.
 
 **With a viewer in front that keeps the keyboard** — Radmin in a remote screen, RDP
-full screen — the keys do nothing: such a program installs a keyboard hook and sends
-every key to the other PC, and Windows only looks at registered hotkeys after the
-hooks. [AutoHotkey](https://www.autohotkey.com/) v2 can get in ahead of it:
+full screen — the agent's keys do nothing: such a program installs a keyboard hook and
+sends every key to the other PC, and Windows only looks at registered hotkeys after
+the hooks. [AutoHotkey](https://www.autohotkey.com/) v2 gets in ahead of it, and
+brings the switcher with it:
 
 ```
 rcm shortcuts ahk [file]
 ```
 
-writes `rcm-shortcuts.ahk` from shortcuts.conf, for AutoHotkey to run. It takes the
-same keys with a hook of its own, put in again a moment after every change of
-foreground window so that it is the newest and so the first to be called, and hands
-each press to the agent, which acts as it always does; with no agent running it starts
-`rcm` for the press instead. Start AutoHotkey the way the viewer is started — as
-administrator if the viewer is, or it sees nothing while that window is in front.
-From then on the file follows the keys: saving a shortcut in the manager, or
-`rcm shortcuts install`, writes it again and a running script reloads itself;
-`remove` leaves it holding none. Since the hook comes before Windows too, a key the
-shell refuses to `RegisterHotKey` (`Win+R`) does work this way.
+writes `rcm-shortcuts.ahk` from shortcuts.conf, for AutoHotkey to run. While that file
+exists it is the keyboard side and the agent is not used: writing it stops the agent
+and its start at logon (delete the file and `rcm shortcuts install` to go back). The
+script takes the keys with a hook of its own, put in again a moment after every change
+of foreground window so that it is the newest and so the first to be called. Start
+AutoHotkey the way the viewer is started — as administrator if the viewer is, or it
+sees nothing while that window is in front. The file follows the keys: saving a
+shortcut in the manager, or `rcm shortcuts install`, writes it again and a running
+script reloads itself; `remove` leaves it holding none, and `list` says whether
+AutoHotkey is running it. Since the hook comes before Windows too, a key the shell
+refuses to `RegisterHotKey` (`Win+R`) does work this way.
 
-Measured against a stand-in that hooks the keyboard whenever its window comes forward,
-with the real AutoHotkey: the agent alone never got the key, and with the script it
-got every one, also the second tap of a held modifier and after 50 ms away. Not
-measured: Radmin itself. A viewer that puts its hook back in *without* a change of
+Next and previous are the switcher, as on Linux. Hold the modifiers and the cards come
+up: live sessions, then every connection with a key of its own that is not running,
+drawn fainter. Tap the key again to move among the live ones and let go to switch; Tab
+and the arrows move too, Enter switches at once, Esc cancels, and a click picks any
+card — one that is not running connects. A tap, let go before the cards are up, goes
+straight to the next session. The cards never take the focus, so the viewer in front
+keeps its keyboard and has nothing to get back when they go.
+
+The script reaches `rcm` only through its command line. `rcm cards [file]` says what
+to draw, a line per card with tabs between kind (`live` or `target`), connection,
+protocol, its colour, host, key, window handle, and the command that goes there; every
+other key starts `rcm goto <sel>`, `rcm focus` or `rcm workspace <name>`. One thing it
+does in rcm's place: a live session's window, whose handle it was given, it brings
+forward itself. Starting rcm for that would be felt on every switch — under Python
+`rcm cards` takes a quarter of a second here, and that much passes before the cards.
+
+Measured with the real AutoHotkey. The hook, against a stand-in that hooks the
+keyboard whenever its window comes forward: the agent alone never got the key, and
+the script got every one, also the second tap of a held modifier and after 50 ms away.
+The switcher, with keys AutoHotkey itself sent — held, tapped, let go — three windows
+standing in for sessions and a script standing in for rcm: the cards up 0.2 s after
+the key and the window in front still in front; next, previous, Tab, Shift+Tab and
+the arrows moving the choice and wrapping; letting go, Enter and a click each going
+to the right window; Esc and a card that is not running each doing what they should;
+two taps counted while rcm was still answering. Not measured: Radmin itself, and the
+keys under your fingers. A viewer that puts its hook back in *without* a change of
 window would be first again until the next one.
 
 ## Command line
@@ -603,7 +627,7 @@ window would be first again until the next one.
 rcm init | list | sessions | gui | focus | next | prev | goto <sel>
 rcm connect <sel> [--<protocol>] [--via <launcher>]
 rcm connect-all <group>
-rcm protocols | detect <protocol> [--write] | creds ... | shortcuts ... | agent
+rcm protocols | detect <protocol> [--write] | creds ... | shortcuts ... | agent | cards [file]
 rcm import <csv> [--overwrite] [--dry-run] | export [csv] | phonebook [out.rpb]
 rcm calibrate <sel> [protocol] | gen-launcher | install-icon
 rcm backup <sel or group>... [--dry-run]
@@ -727,6 +751,15 @@ Things that cost real time, kept here so they cost you less:
 - **In AutoHotkey a space and a semicolon start a comment even inside a quoted
   string.** A connection named `Line 1 ; spare` cut its own hotkey line in two;
   the real AutoHotkey said so, a text comparison would not have. Escape it: `` `; ``.
+- **AutoHotkey's `vk27` is the number pad's key, not the arrow.** `*vk27::` fired for
+  NumpadRight and never for Right, and the same goes for Left, Up, Down, Home, End,
+  PgUp, PgDn, Insert and Delete, which share their virtual keys with the pad. By name
+  (`*Right::`) they fire. The script loaded either way: only sending the keys showed
+  it, so a shortcut on an arrow would have been dead with nothing to say why.
+- **A window that must not take the focus cannot have keys of its own.** The cards
+  are shown without activating (`WS_EX_NOACTIVATE`), so the viewer in front keeps the
+  keyboard; what moves the choice are hotkeys that exist only while the cards are up,
+  listed first so they win over the shortcuts on the same keys.
 - **`RegisterHotKey` answers 1409 for every `Win+letter` and `Win+digit`** the shell
   holds, the digits with Alt too — `Win+R`, `Win+W`, `Win+Q` and `Win+Alt+1` among
   them, which were this program's defaults. Registering and unregistering at once is
@@ -754,9 +787,10 @@ named with its full path (`Plant/Line2`). Names, hosts and usernames are correct
   credentials via the `keyring` package and typing them into a prompt through user32,
   and raises a clear `PlatformError` for moving windows and monitor placement).
   **Done too: the `.exe`** — PyInstaller bundling GTK, see [Windows](#windows) —
-  **and system-wide shortcuts**: `rcm agent` holds them through `RegisterHotKey`,
+  **and system-wide shortcuts**: `rcm agent` holds them through `RegisterHotKey`, or
+  an AutoHotkey script written by `rcm shortcuts ahk`, which is the switcher too —
   see [Keyboard shortcuts](#on-windows). Still to come: a tray icon for that agent,
-  the switcher's card grid, and window management (a session onto its monitor).
+  and window management (a session onto its monitor).
   First run on a real machine
   (Windows 11, October 2026): the command line, and the manager under MSYS2's GTK —
   every layout, Setup, Logs, connecting through mstsc, live cards and disconnect.
