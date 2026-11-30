@@ -1,11 +1,14 @@
 """Windows hotkeys: shortcuts.conf bindings as RegisterHotKey combinations,
-the agent that holds them, and the AutoHotkey script written from them.
+the agent that holds them, and the AutoHotkey script written from them --
+the keys, the switcher, and the cards `rcm cards` gives it.
 
 The parsing and the install/agent logic are tested everywhere, against a
-fake platform. The last class runs only on Windows and uses the real
+fake platform. RealWindowsHotkeys runs only on Windows and uses the real
 RegisterHotKey, a real (never shown) window and the real Run key -- under a
 window class and a registry value of its own, so an installed agent is left
 alone, and with combinations nothing uses (Ctrl+Alt+Shift+Win+F22/F23).
+RealAutoHotkey runs only where AutoHotkey v2 is installed: it has the real
+one load the script, and looks for a running script that holds no key.
 Run from the repository root:  python -m unittest discover -s tests
 """
 import contextlib
@@ -121,6 +124,7 @@ class FakeWindows:
         self.starts = True
         self.presses = []           # what hotkey_agent_run fires
         self.acted = threading.Event()
+        self.scripts = set()        # the script files AutoHotkey is running
 
     def hotkey_for(self, binding):
         return binding_to_hotkey(binding, US_LAYOUT)
@@ -159,8 +163,8 @@ class FakeWindows:
     def notify(self, message):
         self.calls.append(("notify", message))
 
-    def hotkey_press_address(self):
-        return "rcm-hotkey-agent", 0x8002
+    def script_running(self, script):
+        return script in self.scripts
 
     def command_line(self, argv):
         return subprocess.list2cmdline(argv)
@@ -325,25 +329,57 @@ prev = <Ctrl><Alt><Super>q
         self.script.write_text("; an older set of keys\n", encoding="utf-8")
         rcm.shortcuts_install()
         written = self.script.read_text(encoding="utf-8")
-        self.assertIn("*vk52::Press(0xb0052, ", written)
-        self.assertIn("*vk57::Press(0x80057, ", written)
+        self.assertIn("*vk52::Rcm(0xb, ", written)
+        self.assertIn("*vk57::SwitchSession(0x8, 1)", written)
         self.assertNotIn("an older set", written)
 
-    def test_with_the_script_the_agent_runs_holding_nothing(self):
-        # Win+W is the shell's; AutoHotkey's hook still gets it, and hands it over.
+    def test_with_the_script_autohotkey_holds_the_keys_and_no_agent_runs(self):
+        # Win+W is the shell's, and no agent can hold it; a hook takes it.
         self.script.write_text("", encoding="utf-8")
+        self.windows.running = True
         self.windows.taken = {self.FOCUS, self.NEXT, self.PREV}
-        count, warnings = rcm.shortcuts_install()
-        self.assertEqual((count, len(warnings)), (0, 3))
-        self.assertEqual(self.names("autostart"), [("autostart", rcm.agent_argv())])
-        self.assertEqual(len(self.names("spawn")), 1)
+        self.assertEqual(rcm.shortcuts_install(), (3, []))
+        self.assertFalse(self.windows.running)
+        self.assertEqual(self.windows.calls, [("stop",), ("autostart", None)])
+        self.assertEqual(rcm.ahk_keys_held(self.script), 3)
+
+    def test_with_the_script_installed_means_autohotkey_is_running_it(self):
+        self.script.write_text("", encoding="utf-8")
+        rcm.shortcuts_install()
+        self.windows.running = True             # an agent is beside the point
+        self.assertFalse(rcm.shortcuts_installed())
+        self.windows.scripts = {self.script}
+        self.assertTrue(rcm.shortcuts_installed())
+        rcm.shortcuts_remove()                  # still running, holding none
+        self.assertFalse(rcm.shortcuts_installed())
+
+    def test_with_the_script_install_and_list_speak_of_autohotkey(self):
+        self.script.write_text("", encoding="utf-8")
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said), \
+                mock.patch.object(rcm, "run_gsettings", lambda *args: ""):
+            self.assertEqual(rcm.main(["shortcuts", "install"]), 0)
+            self.windows.scripts = {self.script}
+            self.assertEqual(rcm.main(["shortcuts", "list"]), 0)
+            # A key changed in shortcuts.conf and not yet written to the script.
+            rcm.SHORTCUTS.write_text(self.CONF.replace("<Super>w", "<Alt>w"),
+                                     encoding="utf-8")
+            self.assertEqual(rcm.main(["shortcuts", "list"]), 0)
+        said = said.getvalue()
+        self.assertIn(f"3 shortcut(s) written to {self.script}, which holds them "
+                      "in place of the hotkey agent", said)
+        self.assertIn("AutoHotkey is not running it: start the file", said)
+        self.assertEqual(said.count("[in the AutoHotkey script]"), 5)
+        self.assertEqual(said.count("[not in the AutoHotkey script: "), 1)
+        self.assertEqual(said.count(f"AutoHotkey script: {self.script}; running"), 2)
+        self.assertNotIn("hotkey agent:", said)
 
     def test_remove_leaves_the_script_holding_no_keys(self):
         rcm.write_ahk_script()
-        self.windows.running = True
-        rcm.shortcuts_remove()
+        self.assertEqual(rcm.shortcuts_remove(), 3)
         written = self.script.read_text(encoding="utf-8")
-        self.assertNotIn("::Press(", written)
+        self.assertEqual(rcm.ahk_keys_held(self.script), 0)
+        self.assertNotIn("#HotIf Switcher.up", written)
         self.assertIn("; No keys: they were removed with `rcm shortcuts remove`.",
                       written)
 
@@ -365,31 +401,79 @@ workspace:Night shift = <Ctrl><Alt>n
         return rcm.ahk_script(keys)[0].splitlines()
 
     def command(self, *arguments):
-        return subprocess.list2cmdline(rcm.agent_argv()[:-1] + list(arguments))
+        return subprocess.list2cmdline(rcm.quiet_argv() + list(arguments))
+
+    @staticmethod
+    def hotkeys_in(text):
+        return [line for line in text.splitlines()
+                if line.startswith(("#HotIf", "*"))]
+
+    def hotkeys(self):
+        return self.hotkeys_in(rcm.ahk_script()[0])
 
     def test_one_hotkey_per_key_by_virtual_key_under_its_modifiers(self):
-        hotkeys = [line for line in self.lines()
-                   if line.startswith(("#HotIf", "*vk"))]
-        self.assertEqual(hotkeys, [
+        self.assertEqual(self.hotkeys()[9:], [
             "#HotIf Held(0xb)",
-            f"*vk52::Press(0xb0052, '{self.command('focus')}')"
+            f"*vk52::Rcm(0xb, '{self.command('focus')}')"
             "    ; Ctrl+Alt+Win+R  rcm: raise the manager",
             "#HotIf Held(0x1)",
-            f"*vk57::Press(0x10057, '{self.command('next')}')"
-            "    ; Alt+W  rcm: next active session",
+            "*vk57::SwitchSession(0x1, 1)    ; Alt+W  rcm: next active session",
             "#HotIf Held(0x5)",
-            f"*vk74::Press(0x50074, '{self.command('goto', 'Plant/Line 1')}')"
+            f"*vk74::Rcm(0x5, '{self.command('goto', 'Plant/Line 1')}')"
             "    ; Shift+Alt+F5  rcm: Plant/Line 1",
             "#HotIf Held(0x8)",
-            "*vkC0::Press(0x800c0, '"
+            "*vkC0::Rcm(0x8, '"
             + self.command("goto", "Plant/It's `odd` ; 100%")
             .replace("`", "``").replace("'", "`'").replace(";", "`;")
             + "')    ; Win+grave  rcm: Plant/It's `odd` ; 100%",
             "#HotIf Held(0x3)",
-            f"*vk4E::Press(0x3004e, '{self.command('workspace', 'Night shift')}')"
+            f"*vk4E::Rcm(0x3, '{self.command('workspace', 'Night shift')}')"
             "    ; Ctrl+Alt+N  rcm: workspace Night shift",
             "#HotIf",
         ])
+
+    def test_with_the_cards_up_the_keys_move_the_choice_first(self):
+        # Above every other hotkey: AutoHotkey takes the first that applies.
+        self.assertEqual(self.hotkeys()[:9], [
+            "#HotIf Switcher.up",
+            "*vk57::Step(1)",
+            "*vk09::Step(Down(0x10) ? -1 : 1)    ; Tab, back with Shift",
+            "*Right::Step(1)",
+            "*Down::Step(1)",
+            "*Left::Step(-1)",
+            "*Up::Step(-1)",
+            "*vk0D::Commit()    ; Enter",
+            "*vk1B::Cancel()    ; Escape",
+        ])
+
+    def test_the_keys_autohotkey_takes_only_by_name_are_named(self):
+        # Measured with the real one: `*vk27::` is the number pad's 6 with
+        # NumLock off, and the arrow key went past it. So did Delete and Home.
+        rcm.SHORTCUTS.write_text(
+            "[global]\nnext = <Ctrl><Alt>Right\nprev = <Ctrl><Alt>Left\n"
+            "[sessions]\nPlant/Line 1 = <Ctrl><Alt>Delete\n"
+            "Plant/Line 2 = <Ctrl><Alt>Page_Down\n", encoding="utf-8")
+        self.assertEqual([line.split("::")[0] for line in self.hotkeys()
+                          if line.startswith("*")],
+                         ["*Right", "*Left", "*vk09", "*Down", "*Up", "*vk0D", "*vk1B",
+                          "*Right", "*Left", "*Delete", "*PgDn"])
+        self.assertEqual(rcm.ahk_key(0x2D), "Insert")
+        self.assertEqual(rcm.ahk_key(0x41), "vk41")
+        rcm.write_ahk_script()
+        self.assertEqual(rcm.ahk_keys_held(self.script), 4)
+
+    def test_next_and_previous_on_one_key_go_by_what_is_held(self):
+        rcm.SHORTCUTS.write_text("[global]\nnext = <Ctrl><Alt>Tab\n"
+                                 "prev = <Ctrl><Alt><Shift>Tab\n", encoding="utf-8")
+        hotkeys = self.hotkeys()
+        self.assertEqual(hotkeys[:2], ["#HotIf Switcher.up",
+                                       "*vk09::Step(Held(0x7) ? -1 : 1)"])
+        # One hotkey per key and condition, or AutoHotkey refuses the script.
+        self.assertEqual(len([line for line in hotkeys if line.startswith("*vk09::")]), 3)
+        self.assertNotIn("; Tab, back with Shift", "\n".join(hotkeys))
+        self.assertIn("FOOTER := 'Tab next · Tab previous · Tab and the arrows move"
+                      " · Enter switches · Esc cancels · click a card to pick it'",
+                      self.lines())
 
     def test_what_cannot_be_a_key_is_named_not_dropped(self):
         text, count, problems = rcm.ahk_script()
@@ -398,22 +482,43 @@ workspace:Night shift = <Ctrl><Alt>n
         self.assertIn("; left out: Q (rcm: previous active session) cannot be a "
                       "shortcut: it needs Ctrl, Alt or Win", text)
 
-    def test_a_press_goes_to_the_agent_and_only_then_to_a_command(self):
+    def test_a_key_starts_rcm_and_talks_to_no_agent(self):
         lines = self.lines()
-        start = lines.index("Press(combination, command) {")
-        self.assertEqual(lines[start:start + 12], [
-            "Press(combination, command) {",
-            "    ; Alt or Win let go with nothing typed opens the window's menu or the",
-            "    ; Start menu, and the key itself never reaches Windows: type a blank.",
-            "    if (combination >> 16) & 9",
-            '        Send("{Blind}{vkE8}")',
-            "    try {",
-            "        if SendMessage(0x8002, combination, 0, , 'ahk_class rcm-hotkey-agent')",
-            "            return",
-            "    }",
-            "    Run(command)",
+        start = lines.index("Rcm(modifiers, command) {")
+        self.assertEqual(lines[start:start + 14], [
+            "Rcm(modifiers, command) {",
+            "    Blank(modifiers)",
+            "    Cancel()",
+            "    Start(command)",
             "}",
             "",
+            "Start(command) {",
+            "    try {",
+            "        Run(command)",
+            "        return",
+            "    }",
+            '    Say("rcm did not start:`n" command)',
+            "}",
+            "",
+        ])
+        self.assertNotIn("SendMessage", "\n".join(lines))
+        self.assertNotIn("rcm-hotkey-agent", "\n".join(lines))
+
+    def test_the_switcher_asks_rcm_for_its_cards(self):
+        lines = self.lines()
+        self.assertIn(f"RCM_CARDS := '{self.command('cards')}'", lines)
+        self.assertIn("FOOTER := 'W next · Tab and the arrows move · Enter switches"
+                      " · Esc cancels · click a card to pick it'", lines)
+        self.assertIn("""        Run(RCM_CARDS ' "' Switcher.file '"', , "Hide", &asked)""",
+                      lines)
+        # A live session's window comes forward from the script itself.
+        go = lines.index("Go(card) {")
+        self.assertEqual(lines[go + 1:go + 6], [
+            "    if card.live && card.window && WinExist(card.window) {",
+            "        try WinActivate(card.window)",
+            "        return",
+            "    }",
+            "    Start(card.command)",
         ])
 
     def test_it_is_a_hook_script_that_stays_first_and_reloads_itself(self):
@@ -429,7 +534,9 @@ workspace:Night shift = <Ctrl><Alt>n
         # Statements run from the top: none may sit below the first hotkey.
         first_hotkey = next(i for i, line in enumerate(lines) if line.startswith("#HotIf"))
         self.assertLess(max(i for i, line in enumerate(lines)
-                            if line.startswith(("SetTimer(", "DllCall(", "DetectHidden"))),
+                            if line.startswith(("SetTimer(", "DllCall(", "DetectHidden",
+                                                "RCM_CARDS :=", "FOOTER :=",
+                                                "Switcher :="))),
                         first_hotkey)
 
     def test_strings_are_quoted_for_autohotkey(self):
@@ -442,8 +549,8 @@ workspace:Night shift = <Ctrl><Alt>n
     def test_holding_no_keys(self):
         text, count, problems = rcm.ahk_script(keys=False)
         self.assertEqual((count, problems), (0, []))
-        self.assertNotIn("::Press(", text)
-        self.assertIn("Press(combination, command) {", text)
+        self.assertEqual(self.hotkeys_in(text), ["#HotIf"])
+        self.assertIn("Rcm(modifiers, command) {", text)
 
     def test_the_command_writes_the_file_whole(self):
         elsewhere = Path(self.folder.name) / "mine.ahk"
@@ -454,8 +561,11 @@ workspace:Night shift = <Ctrl><Alt>n
         self.assertIn("5 shortcut(s) written to", said.getvalue())
         self.assertIn("warning: Q (rcm: previous active session) cannot be",
                       said.getvalue())
-        # Only the file in its usual place follows the keys afterwards.
+        # Only the file in its usual place follows the keys afterwards, and
+        # only it takes them over from the agent.
         self.assertEqual(said.getvalue().count("is written again when the keys change"), 1)
+        self.assertEqual(said.getvalue().count("the hotkey agent is not used"), 1)
+        self.assertEqual(self.windows.calls, [("stop",), ("autostart", None)])
         self.assertEqual(self.script.read_text(encoding="utf-8"), rcm.ahk_script()[0])
         self.assertEqual(elsewhere.read_text(encoding="utf-8"), rcm.ahk_script()[0])
         self.assertEqual(sorted(p.name for p in Path(self.folder.name).iterdir()),
@@ -467,6 +577,87 @@ workspace:Night shift = <Ctrl><Alt>n
         with self.assertRaisesRegex(rcm.PlatformError, "AutoHotkey script is for Windows"):
             rcm.main(["shortcuts", "ahk"])
         self.assertFalse(self.script.exists())
+
+
+class SwitcherCards(WithShortcutsConf):
+    CONF = """\
+[global]
+next = <Alt>w
+
+[sessions]
+Plant/Line 1 = <Ctrl><Alt>1
+Plant/Line 2 = <Ctrl><Alt>2
+Plant/Gone = <Ctrl><Alt>9
+workspace:Night = <Ctrl><Alt>n
+"""
+
+    def setUp(self):
+        super().setUp()
+        from types import SimpleNamespace as Of
+        self.line2 = rcm.Session("RDP", "Plant/Line 2", "10.0.0.2", 4202, "66310")
+        self.loose = rcm.Session("Radmin", "Loose", "10.0.0.9", 4209, "70000")
+        windowless = rcm.Session("Radmin", "Plant/Line 3", "10.0.0.3", 4203, "")
+        saved = {"Plant/Line 1": Of(default_protocol="radmin"),
+                 "Plant/Line 2": Of(default_protocol="rdp"),
+                 "Loose": Of(default_protocol="radmin")}
+        protocols = {"rdp": Of(label="RDP", color="#2b6cb0"),
+                     "radmin": Of(label="Radmin", color="teal")}
+        for name, value in (("sessions", lambda: [self.line2, windowless, self.loose]),
+                            ("find", saved.get), ("load_protocols", lambda: protocols)):
+            patch = mock.patch.object(rcm, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def goto(self, sel):
+        return subprocess.list2cmdline(rcm.quiet_argv() + ["goto", sel])
+
+    def test_live_sessions_then_the_connections_with_a_key_not_running(self):
+        # No window: nothing to switch to. No such connection: nothing to
+        # connect. A workspace's key opens a set, not a card.
+        self.assertEqual(rcm.switcher_entries(), [
+            ("live", self.line2), ("live", self.loose),
+            ("target", "Plant/Line 1", "<Ctrl><Alt>1")])
+
+    def test_a_card_says_what_to_draw_and_where_to_go(self):
+        self.assertEqual(rcm.switcher_cards(), [
+            ("live", "Plant/Line 2", "RDP", "2B6CB0", "10.0.0.2", "Ctrl+Alt+2",
+             "66310", self.goto("Plant/Line 2")),
+            # A colour AutoHotkey could not take as RRGGBB, and no key.
+            ("live", "Loose", "Radmin", "5A6470", "10.0.0.9", "", "70000",
+             self.goto("Loose")),
+            ("target", "Plant/Line 1", "Radmin", "5A6470", "", "Ctrl+Alt+1", "",
+             self.goto("Plant/Line 1")),
+        ])
+
+    def test_a_line_per_card_with_tabs_between(self):
+        self.assertEqual([line.split("\t") for line in rcm.cards_text().splitlines()],
+                         [list(card) for card in rcm.switcher_cards()])
+        # Nothing inside a field may read as the end of it, or of the card.
+        self.loose.host = "10.0.0.9\tspare\r\nroom"
+        self.assertEqual(rcm.cards_text().splitlines()[1].split("\t")[4],
+                         "10.0.0.9 spare room")
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            self.assertEqual(rcm.main(["cards"]), 0)
+        self.assertEqual(said.getvalue(), rcm.cards_text())
+
+    def test_to_a_file_it_is_written_whole(self):
+        dest = Path(self.folder.name) / "cards.tsv"
+        self.assertEqual(rcm.main(["cards", str(dest)]), 0)
+        self.assertEqual(dest.read_bytes().decode("utf-8"), rcm.cards_text())
+        self.assertFalse(dest.with_name("cards.tsv.tmp").exists())
+
+    def test_a_script_reading_the_file_is_told_why_there_are_no_cards(self):
+        dest = Path(self.folder.name) / "cards.tsv"
+        with mock.patch.object(rcm, "switcher_cards",
+                               side_effect=RuntimeError("protocols.conf:\n bad line 3")):
+            self.assertEqual(rcm.main(["cards", str(dest)]), 1)
+        self.assertEqual(dest.read_bytes(), b"error\tprotocols.conf: bad line 3\n")
+
+    def test_where_rcm_shows_the_cards_itself_there_is_no_such_command(self):
+        self.windows.hotkey_agent = False
+        with self.assertRaisesRegex(rcm.PlatformError, "rcm next"):
+            rcm.main(["cards"])
 
 
 class AgentActsOnPresses(WithShortcutsConf):
@@ -627,21 +818,6 @@ class RealWindowsHotkeys(unittest.TestCase):
             time.sleep(0.01)
         self.assertEqual(self.fired, [1, 0])
 
-    def test_a_press_another_program_saw_first_counts_as_a_press(self):
-        # AutoHotkey's hook, ahead of a viewer that would swallow the key.
-        w32 = self.windows._win32()
-        self.assertTrue(w32.user32.RegisterHotKey(None, 7, *self.F22))
-        self.addCleanup(w32.user32.UnregisterHotKey, None, 7)
-        self.start_agent([self.F22, self.F23])
-        hwnd = w32.agent_window(self.windows._AGENT_CLASS)
-        self.assertEqual(self.windows.hotkey_press_address(),
-                         (self.windows._AGENT_CLASS, w32.WM_AGENT_PRESS))
-        self.assertIs(w32.agent_ask(hwnd, w32.WM_AGENT_PRESS, *self.F23), True)
-        # Windows refused the agent F22 (held above): it is still its key.
-        self.assertIs(w32.agent_ask(hwnd, w32.WM_AGENT_PRESS, *self.F22), True)
-        self.assertIs(w32.agent_ask(hwnd, w32.WM_AGENT_PRESS, MOD_ALT, 0x41), False)
-        self.assertEqual(self.fired, [1, 0])
-
     def test_a_command_line_is_spelled_for_windows(self):
         self.assertEqual(
             self.windows.command_line(["C:/hub/Network Hub.exe", "goto", "Plant/Line 1"]),
@@ -683,6 +859,92 @@ class RealWindowsHotkeys(unittest.TestCase):
         self.windows.hotkey_autostart(None)
         self.assertEqual(self.windows.hotkey_autostart_command(), "")
         self.windows.hotkey_autostart(None)             # twice is not an error
+
+
+def autohotkey_v2():
+    """The AutoHotkey v2 program on this PC, or None."""
+    if sys.platform != "win32":
+        return None
+    import shutil
+    places = [shutil.which("AutoHotkeyV2.exe")] + [
+        os.path.expandvars(place) for place in (
+            r"%LOCALAPPDATA%\Microsoft\WindowsApps\AutoHotkeyV2.exe",
+            r"%ProgramFiles%\AutoHotkey\v2\AutoHotkey64.exe",
+            r"%ProgramFiles%\AutoHotkey\v2\AutoHotkey32.exe")]
+    # lexists: the Store edition's is an alias, which exists() cannot follow.
+    return next((place for place in places if place and os.path.lexists(place)),
+                None)
+
+
+AUTOHOTKEY = autohotkey_v2()
+
+
+@unittest.skipUnless(AUTOHOTKEY, "AutoHotkey v2 is not installed")
+class RealAutoHotkey(WithShortcutsConf):
+    """What only AutoHotkey can say. That it loads the script: comparing
+    text passed one that a semicolon in a connection's name had cut in two.
+    And what a running script looks like from outside."""
+    CONF = """\
+[global]
+focus = <Ctrl><Alt><Super>r
+next = <Ctrl><Alt>Tab
+prev = <Ctrl><Alt><Shift>Tab
+
+[sessions]
+Plant/Line 1 = <Shift><Alt>F5
+Plant/It's `odd` ; 100% = <Super>grave
+Plant/Line 2 = <Ctrl><Alt>Page_Down
+workspace:Night shift = <Ctrl><Alt>n
+"""
+
+    def load(self, text):
+        """(exit code, what it said) of AutoHotkey reading text as a script,
+        which runs none of it."""
+        script = Path(self.folder.name) / "checked.ahk"
+        script.write_text(text, encoding="utf-8")
+        done = subprocess.run([AUTOHOTKEY, "/ErrorStdOut=UTF-8", "/Validate",
+                               str(script)], capture_output=True, timeout=60)
+        return done.returncode, done.stderr.decode("utf-8", "replace")
+
+    def test_it_loads_the_script_with_keys_and_without(self):
+        for keys in (True, False):
+            self.assertEqual(self.load(rcm.ahk_script(keys)[0]), (0, ""))
+
+    def test_and_refuses_one_that_is_broken(self):
+        # Or the test above would pass whatever was written.
+        code, said = self.load(rcm.ahk_script()[0] + "\nStep(1\n")
+        self.assertNotEqual(code, 0)
+        self.assertIn("checked.ahk", said)
+
+    def test_a_running_script_is_found_by_its_file(self):
+        windows = rcm_platform.WindowsNative()
+        folder = Path(self.folder.name)
+        script, other, stop = folder / "idle.ahk", folder / "other.ahk", folder / "stop"
+        # Holds no key and has no hook: it waits for the file, or 30 s.
+        script.write_text(
+            "#Requires AutoHotkey v2.0\n#NoTrayIcon\nPersistent\n"
+            "Started := A_TickCount\n"
+            "SetTimer(Leave, 50)\n"
+            "Leave() {\n"
+            '    if FileExist(A_ScriptDir "\\stop") || A_TickCount - Started > 30000\n'
+            "        ExitApp\n"
+            "}\n", encoding="utf-8")
+        other.write_text("", encoding="utf-8")
+        self.assertFalse(windows.script_running(script))
+        running = subprocess.Popen([AUTOHOTKEY, str(script)])
+        self.addCleanup(running.wait, 30)
+        self.addCleanup(stop.write_text, "", encoding="utf-8")
+        deadline = time.time() + 15
+        while not windows.script_running(script):
+            self.assertLess(time.time(), deadline, "AutoHotkey never came up")
+            time.sleep(0.05)
+        self.assertFalse(windows.script_running(other))
+        # However the file is spelled.
+        self.assertTrue(windows.script_running(str(script).upper()))
+        stop.write_text("", encoding="utf-8")
+        while windows.script_running(script):
+            self.assertLess(time.time(), deadline + 15, "it never left")
+            time.sleep(0.05)
 
 
 if __name__ == "__main__":
