@@ -78,7 +78,8 @@ powershell -ExecutionPolicy Bypass -File packaging\windows\build.ps1 -InstallTo 
 ```
 
 `dist\NetworkComputingHub\` holds the same three as a folder to copy to another PC.
-`-InstallTo` replaces `runtime\` whole, so close the manager first. It is one folder
+`-InstallTo` replaces `runtime\` whole, so close the manager first; a running hotkey
+agent is stopped for the copy and started again by the new build. It is one folder
 rather than one file on purpose: a single `.exe` unpacks its thousand-odd GTK files
 into `%TEMP%` on every start: `rcm list` measured 40 s behind antivirus that way,
 and under two seconds this way.
@@ -570,6 +571,32 @@ There is no card grid here yet: next and previous step straight to the session, 
 press that can do nothing ("no active sessions to focus", a connection that no longer
 exists) says so in a message box, since the agent has no window or console of its own.
 
+**With a viewer in front that keeps the keyboard** — Radmin in a remote screen, RDP
+full screen — the keys do nothing: such a program installs a keyboard hook and sends
+every key to the other PC, and Windows only looks at registered hotkeys after the
+hooks. [AutoHotkey](https://www.autohotkey.com/) v2 can get in ahead of it:
+
+```
+rcm shortcuts ahk [file]
+```
+
+writes `rcm-shortcuts.ahk` from shortcuts.conf, for AutoHotkey to run. It takes the
+same keys with a hook of its own, put in again a moment after every change of
+foreground window so that it is the newest and so the first to be called, and hands
+each press to the agent, which acts as it always does; with no agent running it starts
+`rcm` for the press instead. Start AutoHotkey the way the viewer is started — as
+administrator if the viewer is, or it sees nothing while that window is in front.
+From then on the file follows the keys: saving a shortcut in the manager, or
+`rcm shortcuts install`, writes it again and a running script reloads itself;
+`remove` leaves it holding none. Since the hook comes before Windows too, a key the
+shell refuses to `RegisterHotKey` (`Win+R`) does work this way.
+
+Measured against a stand-in that hooks the keyboard whenever its window comes forward,
+with the real AutoHotkey: the agent alone never got the key, and with the script it
+got every one, also the second tap of a held modifier and after 50 ms away. Not
+measured: Radmin itself. A viewer that puts its hook back in *without* a change of
+window would be first again until the next one.
+
 ## Command line
 
 ```
@@ -684,6 +711,22 @@ Things that cost real time, kept here so they cost you less:
   message queue ahead of the event it hands you, so `GetKeyState` answers for a later
   message and `GetAsyncKeyState` for now: on a quick press both said the Windows key
   was up while its combination was being handled. Event order is the only clock.
+- **Registered hotkeys come after keyboard hooks.** A low-level hook that returns 1
+  ends the key there: with a remote-control viewer in front, `RegisterHotKey` never
+  fires, for any combination. Only an earlier hook helps, and hooks are called newest
+  first — so being first means being put in again after the other program is.
+- **Poll for the foreground window and you lose that race; wait for the event and
+  you win it.** A 250 ms timer re-installing the hook came second to a hook installed
+  on activation, even with the window away for 0.7 s. `EVENT_SYSTEM_FOREGROUND`,
+  acted on 150 ms and again 700 ms later, came first every time.
+- **An AutoHotkey hook put back in forgets which modifiers are held.** `^!F22::`
+  missed the second tap of a held Ctrl+Alt after every window switch. `*F22::` under
+  `#HotIf` with a condition that asks `GetAsyncKeyState` does not care what
+  AutoHotkey remembers — but then nothing masks Alt or Win let go on their own, so
+  the script types the blank key (`vkE8`) itself.
+- **In AutoHotkey a space and a semicolon start a comment even inside a quoted
+  string.** A connection named `Line 1 ; spare` cut its own hotkey line in two;
+  the real AutoHotkey said so, a text comparison would not have. Escape it: `` `; ``.
 - **`RegisterHotKey` answers 1409 for every `Win+letter` and `Win+digit`** the shell
   holds, the digits with Alt too — `Win+R`, `Win+W`, `Win+Q` and `Win+Alt+1` among
   them, which were this program's defaults. Registering and unregistering at once is

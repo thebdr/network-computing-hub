@@ -10,6 +10,7 @@ shortcuts.conf
 ui.conf
 workspaces.conf
 backups.conf
+rcm-shortcuts.ahk
 
 # Generated output
 export/
