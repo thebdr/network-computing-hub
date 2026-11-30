@@ -201,15 +201,8 @@ def build_protocol_css(protos, dark: bool = False) -> bytes:
 
 
 def pretty_key(binding: str) -> str:
-    """'<Super><Alt>1' -> 'Super+Alt+1'. Empty stays empty."""
-    if not binding:
-        return ""
-    mods = re.findall(r"<([^>]+)>", binding)
-    key = re.sub(r"<[^>]+>", "", binding)
-    # A lone letter reads as a key cap, not a character: Super+W, not Super+w.
-    if len(key) == 1 and key.isalpha():
-        key = key.upper()
-    return "+".join([m.replace("Primary", "Ctrl") for m in mods] + [key])
+    """'<Super><Alt>1' -> 'Super+Alt+1' (Win+Alt+1 on Windows). Empty stays empty."""
+    return rcm.binding_label(binding)
 
 
 _CSS_PROVIDER = None
@@ -312,16 +305,23 @@ def proto_label(pid: str) -> str:
 
 class ShortcutButton(Gtk.Button):
     """Click, then press the combo. Gtk.accelerator_name emits exactly the
-    "<Super><Alt>1" syntax Cinnamon's keybinding settings expect."""
+    "<Super><Alt>1" syntax Cinnamon's keybinding settings expect.
+
+    A combination the desktop already acts on never arrives here: Cinnamon's
+    own bindings, and on Windows the shell's Win+letter and Win+digit (Win+R
+    opens Run instead). The button then just keeps waiting."""
 
     def __init__(self, binding: str = ""):
         super().__init__()
         self.binding = binding
         self.capturing = False
+        self.super_down = False     # Windows: see PLATFORM.super_keycodes
         self.set_size_request(160, -1)
         self.refresh()
         self.connect("clicked", self.start)
         self.connect("key-press-event", self.on_key)
+        self.connect("key-release-event", self.on_key_up)
+        self.connect("focus-out-event", self.on_key_up)
 
     def refresh(self) -> None:
         if self.capturing:
@@ -331,12 +331,24 @@ class ShortcutButton(Gtk.Button):
 
     def start(self, *_a) -> None:
         self.capturing = True
+        self.super_down = False
         self.refresh()
         self.grab_focus()
+
+    def on_key_up(self, _w, ev) -> bool:
+        """The Windows key came up, or focus left with it possibly down
+        (its release then goes to whatever took the focus)."""
+        if (ev.type == Gdk.EventType.FOCUS_CHANGE
+                or ev.hardware_keycode in rcm.PLATFORM.super_keycodes):
+            self.super_down = False
+        return False
 
     def on_key(self, _w, ev) -> bool:
         if not self.capturing:
             return False
+        if ev.hardware_keycode in rcm.PLATFORM.super_keycodes:
+            self.super_down = True
+            return True
         name = Gdk.keyval_name(ev.keyval) or ""
         if name == "Escape":
             self.capturing = False
@@ -351,9 +363,17 @@ class ShortcutButton(Gtk.Button):
         if name.startswith(("Shift", "Control", "Alt", "Super", "Meta", "Hyper", "ISO_")):
             return True
         mods = ev.state & Gtk.accelerator_get_default_mod_mask()
-        if not Gtk.accelerator_valid(ev.keyval, mods):
+        keyval = ev.keyval
+        # On Windows GDK names the key by what the modifiers make it type,
+        # and leaves the Windows key out of the state: it was followed above.
+        plain = rcm.PLATFORM.captured_key(ev.hardware_keycode)
+        if plain:
+            keyval = Gdk.unicode_to_keyval(ord(plain))
+        if self.super_down:
+            mods |= Gdk.ModifierType.SUPER_MASK
+        if not Gtk.accelerator_valid(keyval, mods):
             return True
-        self.binding = Gtk.accelerator_name(ev.keyval, mods)
+        self.binding = Gtk.accelerator_name(keyval, mods)
         self.capturing = False
         self.refresh()
         return True
@@ -984,8 +1004,9 @@ class Win(Gtk.Window):
         outer.pack_start(progress, False, False, 0)
 
         detected = self.detect_installed_clients(scan=False)
-        shortcuts_in = any(i.startswith("rcm-") for i in rcm.parse_gsettings_list(
-            rcm.run_gsettings("get", rcm.GS_LIST, "custom-list")))
+        shortcuts_in = rcm.shortcuts_installed()
+        general_keys = ", ".join(pretty_key(binding) for binding
+                                 in rcm.load_shortcuts()[0].values() if binding)
         have_default = bool(rcm.secret_get("DEFAULT"))
         have_conns = bool(rcm.conns_cached())
 
@@ -994,7 +1015,8 @@ class Win(Gtk.Window):
              "Detect installed clients"
              + (f" — found {', '.join(detected)}" if detected else ""),
              "Detect…", self.on_first_run_detect),
-            (shortcuts_in, "Install keyboard shortcuts — Super+R, Super+W/Q",
+            (shortcuts_in, "Install keyboard shortcuts"
+             + (f" — {general_keys}" if general_keys else ""),
              "Install…", self.on_first_run_shortcuts),
             (have_default, "Set default credentials — stored in the keyring",
              "Set…", lambda: (self.on_credentials(),
@@ -1089,10 +1111,13 @@ class Win(Gtk.Window):
             self.say(str(sorry))
             return 0, [str(sorry)]
 
-    def on_first_run_shortcuts(self) -> None:
+    def install_shortcuts_and_say(self, done: str = "installed") -> None:
         count, warnings = self.install_shortcuts()
-        self.say(f"{count} shortcut(s) installed"
+        self.say(f"{count} shortcut(s) {done}"
                  + (f" — {warnings[0]}" if warnings else ""))
+
+    def on_first_run_shortcuts(self) -> None:
+        self.install_shortcuts_and_say()
         self.apply_layout(self.ui_state["layout"])
 
     def build_classic_layout(self):
@@ -3299,9 +3324,7 @@ class Win(Gtk.Window):
         card(0, 1, "Keyboard shortcuts", "shortcuts.conf — global keys, "
              "per-connection jumps, workspace:<name> bindings",
              [("Edit…", self.on_shortcuts),
-              ("Reinstall", lambda: self.say(
-                  "{} shortcut(s) reinstalled".format(
-                      self.install_shortcuts()[0])))],
+              ("Reinstall", lambda: self.install_shortcuts_and_say("reinstalled"))],
              summary_markup=GLib.markup_escape_text(summary))
 
         card(1, 1, "Import / Export",
@@ -3585,9 +3608,10 @@ class Win(Gtk.Window):
             if name in spaces and binding:
                 per_session[f"workspace:{name}"] = binding
         rcm.save_shortcuts(globals_, per_session)
-        self.install_shortcuts()
+        _count, key_warnings = self.install_shortcuts()
         self.refresh_sidebar()
-        self.say(f"{len(spaces)} workspace(s) saved to workspaces.conf")
+        self.say(f"{len(spaces)} workspace(s) saved to workspaces.conf"
+                 + (f" — {key_warnings[0]}" if key_warnings else ""))
 
     def on_backups(self) -> None:
         """Setup ▸ Backups edits backups.conf: where each project's archives
@@ -5240,6 +5264,7 @@ class Win(Gtk.Window):
                 self._dialog(Gtk.MessageType.ERROR,
                              "Could not store the password",
                              "No keyring is available.")
+        key_warnings: list[str] = []
         if new_binding != cur_binding:
             gkeys, per_session = rcm.load_shortcuts()
             if new_binding:
@@ -5247,9 +5272,11 @@ class Win(Gtk.Window):
             else:
                 per_session.pop(sel, None)
             rcm.save_shortcuts(gkeys, per_session)
-            self.install_shortcuts()
+            _count, key_warnings = self.install_shortcuts()
         rcm.gen_launcher()
         self.reload()
+        if key_warnings:     # last, so a refused key is what the status bar says
+            self.say(key_warnings[0])
 
     # ---- sessions ----------------------------------------------------------- #
     def on_focus(self) -> None:
@@ -5652,8 +5679,11 @@ class Win(Gtk.Window):
 
         head = Gtk.Label(xalign=0)
         head.set_markup("Click a shortcut, then press the keys you want.\n"
-                        "<b>Backspace</b> clears it, <b>Escape</b> cancels.")
+                        "<b>Backspace</b> clears it, <b>Escape</b> cancels."
+                        + (f"\n<small>{rcm.PLATFORM.shortcut_hint}</small>"
+                           if rcm.PLATFORM.shortcut_hint else ""))
         box.pack_start(head, False, False, 0)
+        host = rcm.PLATFORM.shortcut_host
 
         g, s = rcm.load_shortcuts()
         buttons: dict[str, ShortcutButton] = {}
@@ -5701,6 +5731,8 @@ class Win(Gtk.Window):
             r += 1
 
         warn = Gtk.Label(xalign=0)
+        warn.set_line_wrap(True)
+        warn.set_max_width_chars(64)
         warn.get_style_context().add_class("dim-label")
         box.pack_start(warn, False, False, 0)
 
@@ -5709,7 +5741,7 @@ class Win(Gtk.Window):
         save = Gtk.Button(label="Save and apply")
         save.get_style_context().add_class("suggested-action")
         row.pack_start(save, False, False, 0)
-        rm = Gtk.Button(label="Remove all from Cinnamon")
+        rm = Gtk.Button(label=f"Remove all from {host}")
         row.pack_end(rm, False, False, 0)
 
         def drop_binding(sel: str) -> None:
@@ -5752,14 +5784,19 @@ class Win(Gtk.Window):
                 return
             rcm.save_shortcuts(gg, ss)
             n, warnings = self.install_shortcuts()
-            warn.set_markup("<small>" + ("; ".join(warnings) if warnings else "") +
-                            "</small>")
-            self.say(f"{n} shortcut(s) saved and registered with Cinnamon")
+            # Escaped: a warning may quote a binding, and "<Super>w" is not markup.
+            warn.set_markup("<small>" + GLib.markup_escape_text(
+                "\n".join(warnings)) + "</small>")
+            self.say(f"{n} shortcut(s) saved and registered with {host}")
             self.reload()
 
         def do_remove(*_a):
-            n = rcm.shortcuts_remove()
-            self.say(f"{n} shortcut(s) removed from Cinnamon "
+            try:
+                n = rcm.shortcuts_remove()
+            except rcm.PlatformError as sorry:
+                self.say(str(sorry))
+                return
+            self.say(f"{n} shortcut(s) removed from {host} "
                      "(shortcuts.conf kept)")
 
         save.connect("clicked", do_save)

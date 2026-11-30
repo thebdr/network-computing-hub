@@ -30,9 +30,10 @@ client does not provide a credentials management, automate the insertion on a pa
 - **Tick connections** to queue them up for the Connect buttons; right-click any
   selection to export it as `.rdp` files, a CSV, or a Radmin phonebook
 
-Linux/X11 (developed on Cinnamon). On Windows the command line and the manager run —
-as a self-contained `.exe`, or under Python — without window control yet; see
-[Windows](#windows) and the [Roadmap](#roadmap).
+Linux/X11 (developed on Cinnamon). On Windows the command line, the manager and the
+system-wide shortcuts run — as a self-contained `.exe`, or under Python — without the
+switcher grid or monitor placement yet; see [Windows](#windows) and the
+[Roadmap](#roadmap).
 
 ---
 
@@ -122,10 +123,12 @@ The default launchers in `protocols.conf` are Linux clients. Set `default = msts
 
 Credential typing works as it does on Linux, so Radmin gets its password typed into
 its prompt, and 👁 Focus raises a live session's window — the one its own process owns,
-so an Explorer window open on `\\host\c$` is never mistaken for it. Not on Windows yet,
-and each says so rather than failing: system shortcuts and the switcher, workspace
-monitor placement, and the icon and `.desktop` installers. These belong to the tray
-agent phase on the [Roadmap](#roadmap).
+so an Explorer window open on `\\host\c$` is never mistaken for it. System-wide
+shortcuts work too, held by a small background agent: see
+[Keyboard shortcuts](#on-windows). Not on Windows yet, and each says so rather than
+failing: the switcher's card grid (the keys step straight to the next session),
+workspace monitor placement, and the icon and `.desktop` installers. These belong to
+the tray agent phase on the [Roadmap](#roadmap).
 
 ## Quick start
 
@@ -537,13 +540,43 @@ rcm shortcuts list|install|remove
 They are stored as Cinnamon custom keybindings with ids prefixed `rcm-`; `remove`
 touches only those.
 
+### On Windows
+
+Windows has no list of "this key runs that command": a combination belongs to
+whichever running program asked for it first. So `rcm shortcuts install` starts one
+small windowless process, `rcm agent`, which holds every combination in
+shortcuts.conf (`RegisterHotKey`) and acts on each press, and registers it to start
+at logon (your own `Run` key, value `NetworkComputingHub hotkeys`). `remove` stops it
+and takes the logon entry away; `list` asks the running agent which keys it holds.
+Saving a shortcut in the manager restarts it, as does `install` after a hand edit.
+
+| Key | Action |
+|---|---|
+| `Ctrl+Alt+Win+R` | raise the manager |
+| `Ctrl+Alt+Win+W` / `Ctrl+Alt+Win+Q` | focus the next / previous live session |
+| *(yours)* | jump to a connection — focus if live, connect if not |
+
+The defaults differ because Windows keeps `Win+letter` and `Win+digit` for itself
+(`Win+R` is Run, `Win+1` the first taskbar button) and refuses them to everyone else:
+such a combination never even reaches the capture button — Windows acts on it
+instead — and one typed into shortcuts.conf is reported as taken, by `install` and
+under **Keyboard shortcuts…**, while the rest still register. A shortcuts.conf
+written before this, or copied from Linux, still says `<Super>r`: capture new
+combinations once. `Ctrl+Alt` alone is AltGr on many keyboards, so `Ctrl+Alt+Q` as a
+shortcut would swallow whatever AltGr+Q types. A key that types needs Ctrl, Alt or
+Win with it; only F1–F24, Pause, Print and Scroll Lock may stand alone.
+
+There is no card grid here yet: next and previous step straight to the session, and a
+press that can do nothing ("no active sessions to focus", a connection that no longer
+exists) says so in a message box, since the agent has no window or console of its own.
+
 ## Command line
 
 ```
 rcm init | list | sessions | gui | focus | next | prev | goto <sel>
 rcm connect <sel> [--<protocol>] [--via <launcher>]
 rcm connect-all <group>
-rcm protocols | detect <protocol> [--write] | creds ... | shortcuts ...
+rcm protocols | detect <protocol> [--write] | creds ... | shortcuts ... | agent
 rcm import <csv> [--overwrite] [--dry-run] | export [csv] | phonebook [out.rpb]
 rcm calibrate <sel> [protocol] | gen-launcher | install-icon
 rcm backup <sel or group>... [--dry-run]
@@ -643,6 +676,18 @@ Things that cost real time, kept here so they cost you less:
 - **`GetConsoleWindow()` is NULL for a console program started with
   `CREATE_NO_WINDOW`**: it has a console, just no window. Whether a prompt can be
   answered is `GetConsoleProcessList()`, which is 0 only in a windowed program.
+- **GDK on Windows never reports the Windows key as a modifier.** Win+Alt+1 arrives
+  as `<Alt>1` and Win+R as a bare `r`, so a captured shortcut silently lost its Super.
+  The key does arrive as a key of its own (GDK calls it `Meta_L`), pressed and
+  released, so follow those two events.
+- **Do not ask Windows whether a key is down from a GTK handler.** GDK reads the
+  message queue ahead of the event it hands you, so `GetKeyState` answers for a later
+  message and `GetAsyncKeyState` for now: on a quick press both said the Windows key
+  was up while its combination was being handled. Event order is the only clock.
+- **`RegisterHotKey` answers 1409 for every `Win+letter` and `Win+digit`** the shell
+  holds, the digits with Alt too — `Win+R`, `Win+W`, `Win+Q` and `Win+Alt+1` among
+  them, which were this program's defaults. Registering and unregistering at once is
+  the only way to ask whether a combination is free.
 
 ### The Radmin phonebook format
 
@@ -664,12 +709,12 @@ named with its full path (`Plant/Line2`). Names, hosts and usernames are correct
   `bin/rcm_platform.py` (`LinuxX11` is the reference behaviour; `WindowsNative`
   really implements detached spawn, process listing, ARP lookup, opening files,
   credentials via the `keyring` package and typing them into a prompt through user32,
-  and raises a clear `PlatformError` for window control, monitor placement and system
-  shortcuts).
-  **Done too: the `.exe`** — PyInstaller bundling GTK, see [Windows](#windows).
-  Still to come: the tray agent owning `RegisterHotKey` and window management
-  (Windows has no per-command keybinding registry, and Win+W/Win+Q are
-  shell-reserved). First run on a real machine
+  and raises a clear `PlatformError` for moving windows and monitor placement).
+  **Done too: the `.exe`** — PyInstaller bundling GTK, see [Windows](#windows) —
+  **and system-wide shortcuts**: `rcm agent` holds them through `RegisterHotKey`,
+  see [Keyboard shortcuts](#on-windows). Still to come: a tray icon for that agent,
+  the switcher's card grid, and window management (a session onto its monitor).
+  First run on a real machine
   (Windows 11, October 2026): the command line, and the manager under MSYS2's GTK —
   every layout, Setup, Logs, connecting through mstsc, live cards and disconnect.
 - VNC is implemented but has not been exercised against a real server

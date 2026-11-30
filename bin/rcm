@@ -967,6 +967,19 @@ def protocol_ids() -> tuple[str, ...]:
         return ()
 
 
+# What the default shortcuts hold down: (the general keys, a connection's).
+# Windows' own shell has Win+letter and Win+digit (Win+R is Run, Win+1 the
+# first taskbar button) and refuses them to everyone else, so there the same
+# keys take Ctrl and Alt as well.
+SHORTCUT_MODS = (("<Ctrl><Alt><Super>", "<Ctrl><Alt><Super>")
+                 if PLATFORM.hotkey_agent else ("<Super>", "<Super><Alt>"))
+# Said in shortcuts.conf itself, where a refused key gets fixed.
+SHORTCUTS_NOTE = ("""\
+#
+# On Windows <Super> is the Windows key. Windows keeps Win+letter and
+# Win+digit for itself (Win+R is Run), so hold Ctrl, Alt or Shift with it.
+""" if PLATFORM.hotkey_agent else "")
+
 # First-run defaults. These are written to disk as real, commented, hand-editable
 # files -- they are never used as invisible in-code fallbacks. That is what makes
 # "fail loudly on bad config" livable: a fresh clone gets files it can see.
@@ -1222,7 +1235,7 @@ dark = off
 # Leave empty to auto-detect; Help asks once when nothing is found.
 editor =
 """,
-    "shortcuts.conf": """\
+    "shortcuts.conf": f"""\
 # System-wide keyboard shortcuts.
 #
 # Edited from the manager (menu -> Keyboard shortcuts...) or by hand.
@@ -1230,18 +1243,18 @@ editor =
 #
 # Binding syntax is Cinnamon's: <Super> <Ctrl> <Alt> <Shift> plus a key,
 # e.g. <Super>r, <Super><Alt>1, <Super>grave.
-
+{SHORTCUTS_NOTE}
 [global]
 # Raise the manager
-focus = <Super>r
+focus = {SHORTCUT_MODS[0]}r
 # Next active session
-next = <Super>w
+next = {SHORTCUT_MODS[0]}w
 # Previous active session
-prev = <Super>q
+prev = {SHORTCUT_MODS[0]}q
 
 [sessions]
 # Focuses the connection if a session is live, otherwise connects it.
-# One line per connection, e.g.:  GROUP/Host = <Super><Alt>1
+# One line per connection, e.g.:  GROUP/Host = {SHORTCUT_MODS[1]}1
 # `workspace:<name> = <combo>` opens that whole workspace instead.
 """,
 }
@@ -3171,6 +3184,7 @@ def save_shortcuts(globals_: dict[str, str], per_session: dict[str, str]) -> Non
         "#",
         "# Binding syntax is Cinnamon's: <Super> <Ctrl> <Alt> <Shift> plus a key,",
         "# e.g. <Super>r, <Super><Alt>1, <Super>grave.",
+        *SHORTCUTS_NOTE.splitlines(),
         "",
         "[global]",
     ]
@@ -3219,15 +3233,28 @@ def _binding_conflicts(binding: str) -> list[str]:
     return out
 
 
-def shortcut_specs() -> list[tuple[str, str, str, str]]:
-    """(id, name, command, binding) for everything in shortcuts.conf."""
-    me = str(Path(__file__).resolve())
+def binding_label(binding: str) -> str:
+    """'<Super><Alt>1' -> 'Super+Alt+1', or 'Win+Alt+1' on Windows. Empty
+    stays empty."""
+    if not binding:
+        return ""
+    mods = re.findall(r"<([^>]+)>", binding)
+    key = re.sub(r"<[^>]+>", "", binding)
+    # A lone letter reads as a key cap, not a character: Super+W, not Super+w.
+    if len(key) == 1 and key.isalpha():
+        key = key.upper()
+    return "+".join([m.replace("Primary", "Ctrl").replace("Super", PLATFORM.super_name)
+                     for m in mods] + [key])
+
+
+def shortcut_actions() -> list[tuple[str, str, list[str], str]]:
+    """(id, name, rcm arguments, binding) for everything in shortcuts.conf."""
     g, s = load_shortcuts()
-    specs: list[tuple[str, str, str, str]] = []
+    actions: list[tuple[str, str, list[str], str]] = []
     for action, desc in GLOBAL_ACTIONS:
         if g.get(action):
-            specs.append((f"rcm-{action}", f"rcm: {desc.lower()}",
-                          f"{me} {action}", g[action]))
+            actions.append((f"rcm-{action}", f"rcm: {desc.lower()}",
+                            [action], g[action]))
     for sel, binding in s.items():
         if not binding:
             continue
@@ -3235,20 +3262,179 @@ def shortcut_specs() -> list[tuple[str, str, str, str]]:
         # workspaces.conf comment has always promised.
         if sel.startswith("workspace:"):
             name = sel.split(":", 1)[1].strip()
-            specs.append((f"rcm-workspace-{slugify(name)}",
-                          f"rcm: workspace {name}",
-                          f"{me} workspace {shlex.quote(name)}", binding))
+            actions.append((f"rcm-workspace-{slugify(name)}",
+                            f"rcm: workspace {name}", ["workspace", name],
+                            binding))
             continue
-        specs.append((f"rcm-goto-{slugify(sel)}", f"rcm: {sel}",
-                      f"{me} goto {shlex.quote(sel)}", binding))
-    return specs
+        actions.append((f"rcm-goto-{slugify(sel)}", f"rcm: {sel}",
+                        ["goto", sel], binding))
+    return actions
 
 
+def shortcut_specs() -> list[tuple[str, str, str, str]]:
+    """(id, name, command, binding): shortcut_actions as command lines, for
+    a desktop that runs a command per key."""
+    me = str(Path(__file__).resolve())
+    return [(_id, name,
+             " ".join([me, args[0], *(shlex.quote(a) for a in args[1:])]),
+             binding)
+            for _id, name, args, binding in shortcut_actions()]
+
+
+# ---- the hotkey agent: Windows, where no desktop runs a command per key ---- #
+TAKEN = "is taken by Windows or another program -- pick another combination"
+
+
+def agent_argv() -> list[str]:
+    """The command that runs the hotkey agent, with no console window: the
+    windowed .exe, or pythonw where this is Python."""
+    if FROZEN:
+        windowed = APP / "NetworkComputingHub.exe"
+        return [str(windowed if windowed.is_file() else sys.executable), "agent"]
+    quiet = Path(sys.executable).with_name("pythonw.exe")
+    return [str(quiet if quiet.is_file() else sys.executable),
+            str(Path(__file__).resolve()), "agent"]
+
+
+def hotkey_plan() -> tuple[list[tuple[list[str], str, tuple[int, int]]], list[str]]:
+    """shortcuts.conf as the agent holds it: ([(rcm arguments, binding,
+    (modifiers, virtual key))], what cannot be held and why)."""
+    plan: list[tuple[list[str], str, tuple[int, int]]] = []
+    problems: list[str] = []
+    owner: dict[tuple[int, int], str] = {}
+    for _id, name, args, binding in shortcut_actions():
+        label = binding_label(binding)
+        try:
+            combo = PLATFORM.hotkey_for(binding)
+        except ValueError as why:
+            problems.append(f"{label} ({name}) cannot be a shortcut: {why}")
+            continue
+        if combo in owner:
+            problems.append(f"{label} is bound twice: {owner[combo]} keeps "
+                            f"it, {name} does not get it")
+            continue
+        owner[combo] = name
+        plan.append((args, binding, combo))
+    return plan, problems
+
+
+def agent_install(wait_seconds: float = 15.0) -> tuple[int, list[str]]:
+    """(Re)start the agent on the current shortcuts.conf: (combinations it
+    holds, warnings). It is also set to start at logon -- or, with nothing
+    left to hold, not to run at all."""
+    # The old agent goes first: what it holds would look taken to the check
+    # below, and it reads shortcuts.conf only when it starts.
+    if not PLATFORM.hotkey_agent_stop():
+        raise PlatformError("the running hotkey agent did not stop; end "
+                            "it from Task Manager and install again")
+    plan, warnings = hotkey_plan()
+    free = 0
+    for _args, binding, combo in plan:
+        if PLATFORM.hotkey_free(*combo):
+            free += 1
+        else:
+            warnings.append(f"{binding_label(binding)} {TAKEN}")
+    try:
+        PLATFORM.hotkey_autostart(agent_argv() if free else None)
+    except OSError as problem:
+        warnings.append(f"not set to start at logon: {problem}")
+    if not free:
+        return 0, warnings
+    spawn_detached(agent_argv())
+    deadline = time.time() + wait_seconds
+    while not PLATFORM.hotkey_agent_running():
+        if time.time() > deadline:
+            warnings.append("the hotkey agent did not start -- run "
+                            f"`{subprocess.list2cmdline(agent_argv())}` "
+                            "from a terminal to see why")
+            return 0, warnings
+        time.sleep(0.05)
+    return free, warnings
+
+
+def agent_remove() -> int:
+    """Stop the agent and its start at logon; how many keys it was holding."""
+    held = sum(1 for _args, _binding, combo in hotkey_plan()[0]
+               if PLATFORM.hotkey_agent_owns(*combo))
+    if not PLATFORM.hotkey_agent_stop():
+        raise PlatformError("the running hotkey agent did not stop; end "
+                            "it from Task Manager")
+    PLATFORM.hotkey_autostart(None)
+    return held
+
+
+def run_hotkey_agent() -> int:
+    """`rcm agent`: hold every shortcuts.conf combination, act on each press.
+
+    A press runs the same command the key is bound to on Linux (`rcm goto
+    <sel>`, `rcm focus`...), in this process: starting a new one per press
+    would cost the .exe's start-up time on every key. One press at a time,
+    in the order pressed, so a second key cannot pull focus from a password
+    prompt the first is still typing into. shortcuts.conf is read once;
+    `rcm shortcuts install` restarts the agent to reread it.
+    """
+    import contextlib
+    import io
+    import queue
+    import threading
+    plan, _problems = hotkey_plan()
+    presses: queue.Queue = queue.Queue()
+
+    def act() -> None:
+        while True:
+            args = plan[presses.get()][0]
+            said = io.StringIO()
+            try:
+                # The manager may have added or renamed connections since.
+                conns_cached(refresh=True)
+                with contextlib.redirect_stderr(said):
+                    code = main(list(args))
+            except Exception as problem:    # one bad press must not end the agent
+                code, said = 1, io.StringIO(f"{' '.join(args)}: {problem}")
+            if code:
+                notify(said.getvalue().strip() or f"{' '.join(args)} failed")
+
+    threading.Thread(target=act, daemon=True).start()
+    if not PLATFORM.hotkey_agent_run([combo for _a, _b, combo in plan],
+                                     presses.put):
+        print("rcm: the hotkey agent is already running", file=sys.stderr)
+        return 1
+    return 0
+
+
+def shortcuts_installed() -> bool:
+    """Whether anything of ours is registered with the desktop right now."""
+    if PLATFORM.hotkey_agent:
+        return PLATFORM.hotkey_agent_running()
+    return any(i.startswith("rcm-") for i in parse_gsettings_list(
+        run_gsettings("get", GS_LIST, "custom-list")))
+
+
+@help_topic("shortcuts", "System-wide keyboard shortcuts",
+            ("shortcut", "hotkey", "keys", "win", "super", "agent"),
+            section="Setup")
 def shortcuts_install() -> tuple[int, list[str]]:
+    """Keys that work from anywhere: raise the manager, step through live
+    sessions, jump to one connection or open a workspace.
+
+    shortcuts.conf holds them; set a connection's key in its Edit dialog and
+    the general ones under Keyboard shortcuts…, by clicking the button and
+    pressing the combination. Saving registers them at once. On Linux they
+    become Cinnamon custom keybindings, which run `rcm goto <sel>` and the
+    like. Windows has no such list: a small windowless `rcm agent` holds the
+    combinations, acts on each press, and starts at logon; Remove all (or
+    `rcm shortcuts remove`) stops it. There, Win+letter and Win+digit belong
+    to Windows itself — Win+R opens Run instead of reaching the button — so
+    hold Ctrl, Alt or Shift as well; a combination something else already
+    holds is named when you save, and the rest still register. Next and
+    previous step straight to the session on Windows; the card grid is
+    Linux's.
+    """
     if not PLATFORM.system_shortcuts:
         raise PlatformError("system shortcuts are not available on "
-                            f"{PLATFORM.name} yet -- the tray agent phase of "
-                            "the port plan owns hotkeys there")
+                            f"{PLATFORM.name}")
+    if PLATFORM.hotkey_agent:
+        return agent_install()
     specs = shortcut_specs()
     warnings = []
     for _id, _name, _cmd, binding in specs:
@@ -3274,6 +3460,8 @@ def shortcuts_install() -> tuple[int, list[str]]:
 def shortcuts_remove() -> int:
     if not PLATFORM.system_shortcuts:
         return 0
+    if PLATFORM.hotkey_agent:
+        return agent_remove()
     current = parse_gsettings_list(run_gsettings("get", GS_LIST, "custom-list"))
     mine = [i for i in current if i.startswith("rcm-")]
     for _id in mine:
@@ -3427,6 +3615,7 @@ USAGE = """rcm -- remote connection manager
   rcm next | rcm prev            focus the next/previous active session
   rcm goto <sel>                 focus that session, or connect it if it isn't up
   rcm shortcuts list|install|remove   system-wide keys, from shortcuts.conf
+  rcm agent                      Windows: hold those keys (shortcuts install starts it)
   rcm calibrate <sel> [proto]    open a credential prompt, report it, type nothing
   rcm import <file.csv> [--overwrite] [--dry-run]
   rcm export [file.csv]          default: export/connections.csv
@@ -3880,11 +4069,16 @@ def main(argv: list[str]) -> int:
         return 0
 
     if cmd in ("next", "prev", "cycle"):
-        if not PLATFORM.window_control:
-            raise PlatformError(f"the session switcher is not available on "
-                                f"{PLATFORM.name} yet -- it needs the window "
-                                "control the tray agent phase brings")
         delta = -1 if cmd == "prev" else 1
+        if not PLATFORM.window_control:
+            # No card grid here yet -- it is built on X's grabs and signals.
+            # Each press steps straight to the next session, as it does on
+            # Linux when no modifier is held.
+            msg = step_session(delta)
+            print(msg)
+            if not msg.startswith("focused"):
+                notify(msg)
+            return 0
         # A switcher is already on screen: tell it to move and get out of the way.
         pid = switcher_pid()
         if pid:
@@ -3905,9 +4099,25 @@ def main(argv: list[str]) -> int:
             active = parse_gsettings_list(run_gsettings("get", GS_LIST, "custom-list"))
             if not specs:
                 print("nothing configured in", SHORTCUTS)
-            if not PLATFORM.system_shortcuts:
-                print(f"  (system shortcuts are not available on {PLATFORM.name} "
-                      "yet; these stay unregistered)")
+            if PLATFORM.hotkey_agent:
+                running = PLATFORM.hotkey_agent_running()
+                for _id, name, _cmdline, binding in specs:
+                    try:
+                        owned = PLATFORM.hotkey_agent_owns(
+                            *PLATFORM.hotkey_for(binding))
+                    except ValueError as why:
+                        state = f"cannot be a shortcut: {why}"
+                    else:
+                        state = ("not installed" if not running
+                                 else "installed" if owned
+                                 else "the agent does not answer" if owned is None
+                                 else "not held: taken by Windows or another "
+                                      "program, or changed since the last install")
+                    print(f"  {binding:22} {name:28} [{state}]")
+                starts = PLATFORM.hotkey_autostart_command()
+                print(f"hotkey agent: {'running' if running else 'not running'}"
+                      f"; at logon: {starts or 'not started'}")
+                return 0
             for _id, name, cmdline, binding in specs:
                 state = "installed" if _id in active else "not installed"
                 print(f"  {binding:22} {name:28} [{state}]")
@@ -3922,14 +4132,27 @@ def main(argv: list[str]) -> int:
                 return 1
             for w in warnings:
                 print(f"  warning: {w}")
-            print(f"{n} shortcut(s) registered with Cinnamon")
-            print(f"remove them again with: {Path(__file__).resolve()} shortcuts remove")
+            print(f"{n} shortcut(s) registered with {PLATFORM.shortcut_host}")
+            if PLATFORM.hotkey_agent and n:
+                print("held by the hotkey agent, which is running now and "
+                      "starts at every logon")
+            # The .exe runs this file from inside runtime\, under a name
+            # nobody can type.
+            me = sys.executable if FROZEN else Path(__file__).resolve()
+            print(f"remove them again with: {me} shortcuts remove")
             return 0
         if sub == "remove":
             print(f"{shortcuts_remove()} shortcut(s) removed")
             return 0
         print(f"unknown shortcuts subcommand: {sub}", file=sys.stderr)
         return 2
+
+    if cmd == "agent":
+        if not PLATFORM.hotkey_agent:
+            raise PlatformError(f"{PLATFORM.shortcut_host} runs each "
+                                "shortcut's command itself; there is no "
+                                f"agent to run on {PLATFORM.name}")
+        return run_hotkey_agent()
 
     if cmd == "gui":
         sys.path.insert(0, str(Path(__file__).resolve().parent))
