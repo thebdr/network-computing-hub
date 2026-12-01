@@ -437,7 +437,7 @@ workspace:Night shift = <Ctrl><Alt>n
         self.assertEqual(self.hotkeys()[:9], [
             "#HotIf Switcher.up",
             "*vk57::Step(1)",
-            "*vk09::Step(Down(0x10) ? -1 : 1)    ; Tab, back with Shift",
+            "*vk09::Step(HeldNow() & 4 ? -1 : 1)    ; Tab, back with Shift",
             "*Right::Step(1)",
             "*Down::Step(1)",
             "*Left::Step(-1)",
@@ -485,8 +485,9 @@ workspace:Night shift = <Ctrl><Alt>n
     def test_a_key_starts_rcm_and_talks_to_no_agent(self):
         lines = self.lines()
         start = lines.index("Rcm(modifiers, command) {")
-        self.assertEqual(lines[start:start + 14], [
+        self.assertEqual(lines[start:start + 15], [
             "Rcm(modifiers, command) {",
+            "    Took(command)",
             "    Blank(modifiers)",
             "    Cancel()",
             "    Start(command)",
@@ -528,16 +529,57 @@ workspace:Night shift = <Ctrl><Alt>n
                        "SetTimer(ReloadWhenRewritten, 2000)",
                        "    SetTimer(StayFirst, -150)",
                        "    SetTimer(StayFirstLate, -700)",
-                       "    InstallKeybdHook(true, true)",
                        '    return DllCall("GetAsyncKeyState", "Int", key, "Short") < 0'):
             self.assertIn(needed, lines)
+        # Put back in, but never with a window of the script itself in front:
+        # measured, a hook installed then is not called (see ahk_script).
+        again = lines.index("StayFirst() {")
+        self.assertEqual([line for line in lines[again + 1:again + 10]
+                          if not line.lstrip().startswith(";")],
+                         ["    Mods.again := A_TickCount",
+                          '    if !WinActive("ahk_pid " ProcessExist())',
+                          "        InstallKeybdHook(true, true)",
+                          "}"])
         # Statements run from the top: none may sit below the first hotkey.
         first_hotkey = next(i for i, line in enumerate(lines) if line.startswith("#HotIf"))
+        calls = ("ListenToHook()", "ListenToKeyboard()", "TraceWanted()")
         self.assertLess(max(i for i, line in enumerate(lines)
-                            if line.startswith(("SetTimer(", "DllCall(", "DetectHidden",
-                                                "RCM_CARDS :=", "FOOTER :=",
-                                                "Switcher :="))),
+                            if line in calls or line.startswith((
+                                "SetTimer(", "DllCall(", "DetectHidden", "RCM_CARDS :=",
+                                "FOOTER :=", "Switcher :=", "MODIFIER :=", "HOOK_KEYS :=",
+                                "BOUND :=", "Mods :=", "Trace :=", "A_MaxHotkeys"))),
                         first_hotkey)
+        for call in calls:
+            self.assertIn(call, lines[:first_hotkey])
+
+    def test_the_modifiers_are_followed_by_the_script_not_asked_of_windows(self):
+        # Over a viewer that swallows Alt, Windows says Alt is up: see the
+        # real AutoHotkey's test below for what the script makes of them.
+        lines = self.lines()
+        for needed in ("ListenToHook()", "ListenToKeyboard()",
+                       '    watch := InputHook("V L0")      '
+                       "; V: every key goes on its way; L0: nothing typed is collected",
+                       '    watch.KeyOpt("{LShift}{RShift}{LCtrl}{RCtrl}{LAlt}{RAlt}{LWin}{RWin}", "N")',
+                       "        OnMessage(0xFF, KeyboardSaid)",
+                       "    return bits = modifiers",
+                       "    return (HeldNow() & modifiers) != 0",
+                       "BOUND := Map(0x52, 'R', 0x57, 'W', 0x74, 'F5', 0xc0, 'grave', 0x4e, 'N')"):
+            self.assertIn(needed, lines)
+        held = lines.index("Held(modifiers) {")
+        self.assertEqual(lines[held + 1], "    bits := HeldNow()")
+        self.assertIn("BOUND := Map()", rcm.ahk_script(keys=False)[0].splitlines())
+
+    def test_what_it_saw_goes_to_a_file_only_while_that_file_exists(self):
+        lines = self.lines()
+        for needed in ("Trace := {file: A_ScriptDir '\\rcm-shortcuts.trace', on: false}",
+                       "TraceWanted()", "SetTimer(TraceWanted, 2000)",
+                       '    try wanted := FileExist(Trace.file) != "" '
+                       "&& FileGetSize(Trace.file) < 1000000"):
+            self.assertIn(needed, lines)
+        # Of a key that is not a modifier nothing is looked at unless it is on,
+        # and then only a bound one.
+        guard = lines.index("    if !Trace.on || !BOUND.Has(vk)")
+        self.assertEqual(lines[guard + 1], "        return")
 
     def test_strings_are_quoted_for_autohotkey(self):
         self.assertEqual(rcm.ahk_quote("plain"), "'plain'")
@@ -915,6 +957,84 @@ workspace:Night shift = <Ctrl><Alt>n
         code, said = self.load(rcm.ahk_script()[0] + "\nStep(1\n")
         self.assertNotEqual(code, 0)
         self.assertIn("checked.ahk", said)
+
+    def test_it_counts_the_modifiers_it_was_told_of(self):
+        """The script's own account of what is held, run by AutoHotkey with
+        no hook and no key sent: the functions, told of keys going down and
+        up as its hook and the keyboard would tell it."""
+        folder = Path(self.folder.name)
+        script, said = folder / "counts.ahk", folder / "said.txt"
+        script.write_text(
+            "#Requires AutoHotkey v2.0\n#NoTrayIcon\n" + rcm.AHK_STATE
+            + "BOUND := Map()\nSwitcher := {up: false}\nRCM_CARDS := ''\nFOOTER := ''\n"
+            + r"""
+Out(name, value) {
+    FileAppend(name "=" value "`n", A_ScriptDir "\said.txt", "UTF-8-RAW")
+}
+; Asked with Windows not believed about any modifier (as about one seen
+; let go), so that whoever is typing while the test runs changes nothing.
+Ask(what, modifiers := 0) {
+    for bit in [1, 2, 4, 8]
+        Mods.gone[bit] := true
+    return what = "now" ? HeldNow() : what = "held" ? Held(modifiers) : StillHeld(modifiers)
+}
+ModDown("LAlt", "our hook")
+Out("alt down", Ask("now"))
+ModDown("RCtrl", "the keyboard")
+Out("and ctrl", Ask("now"))
+ModUp("LAlt", "the keyboard")              ; either may say it was let go
+Out("alt up", Ask("now"))
+Out("exactly ctrl", Ask("held", 2) " " Ask("held", 3) " " Ask("held", 0))
+Out("still", Ask("still", 2) " " Ask("still", 5))
+ModUp("RCtrl", "our hook")
+Out("none", Ask("now"))
+; Both Shifts: one let go leaves it held.
+ModDown("LShift", "our hook"), ModDown("RShift", "our hook"), ModUp("LShift", "our hook")
+Out("one shift left", Ask("now"))
+ModUp("RShift", "our hook")
+; Forgotten 30 s after the last word of it.
+Mods.held["LWin"] := A_TickCount - 31000
+Out("old", Ask("now") " " Mods.held.Has("LWin"))
+; And, held since before another window came forward, 2 s after that.
+Mods.held["LWin"] := A_TickCount - 5000, Mods.front := A_TickCount - 1000
+Out("just switched", Ask("now"))
+Mods.front := A_TickCount - 3000
+Out("switched a while ago", Ask("now"))
+; AltGr is Ctrl and Alt, where the layout has one.
+ModDown("RAlt", "the keyboard")
+Out("right alt", (Ask("now") = (LayoutHasAltGr() ? 3 : 1)) " " (Mods.held.Has("AltGr") = LayoutHasAltGr()))
+ModUp("RAlt", "the keyboard")
+Out("right alt up", Ask("now"))
+; The trace: nothing without its file, a line with it.
+Trace.file := A_ScriptDir "\trace.txt"
+TraceWanted()
+ModDown("LAlt", "our hook"), ModUp("LAlt", "our hook")
+Out("untraced", Trace.on " " (FileExist(Trace.file) != ""))
+FileAppend("", Trace.file)
+TraceWanted()
+ModDown("LAlt", "our hook"), ModDown("LAlt", "our hook"), ModUp("LAlt", "our hook")
+Ask("held", 1)                              ; nothing held: nothing to say
+ModDown("LShift", "the keyboard")
+Ask("held", 1)
+"""
+            + "ExitApp\n" + rcm.AHK_FUNCTIONS, encoding="utf-8")
+        done = subprocess.run([AUTOHOTKEY, "/ErrorStdOut=UTF-8", str(script)],
+                              capture_output=True, timeout=60)
+        self.assertEqual((done.returncode, done.stderr.decode("utf-8", "replace")),
+                         (0, ""))
+        self.assertEqual(said.read_text(encoding="utf-8").splitlines(), [
+            "alt down=1", "and ctrl=3", "alt up=2", "exactly ctrl=1 0 0",
+            "still=1 0", "none=0", "one shift left=4", "old=0 0",
+            "just switched=8", "switched a while ago=0", "right alt=1 1",
+            "right alt up=0", "untraced=0 0"])
+        # Twice down is the key repeating, and nothing held is nothing to say.
+        traced = [line.split("  ")[1] for line in
+                  (folder / "trace.txt").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(traced, [
+            "tracing: the keyboard's raw input is refused",     # never asked for here
+            "LAlt down, by our hook", "LAlt up, by our hook",
+            "LShift down, by the keyboard",
+            "a bound key with Shift held: it wants Alt, so it is not taken"])
 
     def test_a_running_script_is_found_by_its_file(self):
         windows = rcm_platform.WindowsNative()
