@@ -585,9 +585,13 @@ writes `rcm-shortcuts.ahk` from shortcuts.conf, for AutoHotkey to run. While tha
 exists it is the keyboard side and the agent is not used: writing it stops the agent
 and its start at logon (delete the file and `rcm shortcuts install` to go back). The
 script takes the keys with a hook of its own, put in again a moment after every change
-of foreground window so that it is the newest and so the first to be called. Start
-AutoHotkey the way the viewer is started — as administrator if the viewer is, or it
-sees nothing while that window is in front. The file follows the keys: saving a
+of foreground window so that it is the newest and so the first to be called. Which of
+Alt, Ctrl, Shift and Win are held it follows itself, as they go down and up — through
+that hook, and from the keyboard's raw input — because Windows cannot be asked: a
+viewer that keeps the keyboard swallows Alt, and a swallowed key is never down for
+Windows. Start AutoHotkey the way the viewer is started — as administrator if the
+viewer is, or it sees nothing while that window is in front. The file follows the
+keys: saving a
 shortcut in the manager, or `rcm shortcuts install`, writes it again and a running
 script reloads itself; `remove` leaves it holding none, and `list` says whether
 AutoHotkey is running it. Since the hook comes before Windows too, a key the shell
@@ -609,17 +613,32 @@ does in rcm's place: a live session's window, whose handle it was given, it brin
 forward itself. Starting rcm for that would be felt on every switch — under Python
 `rcm cards` takes a quarter of a second here, and that much passes before the cards.
 
+When a key does nothing, ask the script what it saw: make an empty file
+`rcm-shortcuts.trace` beside it. While that file exists the script writes into it
+each modifier going down and up and which of the two said so, each bound key pressed
+with one held and whether it was taken, and the program in front — no other key, and
+nothing at all without the file. Delete it to stop.
+
 Measured with the real AutoHotkey. The hook, against a stand-in that hooks the
 keyboard whenever its window comes forward: the agent alone never got the key, and
 the script got every one, also the second tap of a held modifier and after 50 ms away.
-The switcher, with keys AutoHotkey itself sent — held, tapped, let go — three windows
+Against a second stand-in, whose hook behind the script's swallows Ctrl, Alt and
+Shift — Windows then says all three are up while they are held, which is how the
+first script failed over Radmin: that script let the key through to the stand-in,
+and this one took it, kept the cards up for as long as the keys were held, counted
+two taps, and let nothing but the modifiers reach the stand-in.
+The switcher, with keys sent by AutoHotkey — held, tapped, let go — three windows
 standing in for sessions and a script standing in for rcm: the cards up 0.2 s after
 the key and the window in front still in front; next, previous, Tab, Shift+Tab and
 the arrows moving the choice and wrapping; letting go, Enter and a click each going
 to the right window; Esc and a card that is not running each doing what they should;
 two taps counted while rcm was still answering. Not measured: Radmin itself, and the
-keys under your fingers. A viewer that puts its hook back in *without* a change of
-window would be first again until the next one.
+keys under your fingers. Nor a viewer whose hook is *ahead* of the script's — one
+that puts its own back in without a change of window. For that the script puts its
+hook in again when the keyboard's raw input reports a modifier its hook did not see;
+whether raw input does report a key from the keyboard that another hook swallowed
+could not be tried without a keyboard (of a key sent by a program it reports
+nothing), and the trace is where it will show.
 
 ## Command line
 
@@ -745,9 +764,27 @@ Things that cost real time, kept here so they cost you less:
   acted on 150 ms and again 700 ms later, came first every time.
 - **An AutoHotkey hook put back in forgets which modifiers are held.** `^!F22::`
   missed the second tap of a held Ctrl+Alt after every window switch. `*F22::` under
-  `#HotIf` with a condition that asks `GetAsyncKeyState` does not care what
-  AutoHotkey remembers — but then nothing masks Alt or Win let go on their own, so
-  the script types the blank key (`vkE8`) itself.
+  `#HotIf` with a condition of the script's own does not care what AutoHotkey
+  remembers — but then nothing masks Alt or Win let go on their own, so the script
+  types the blank key (`vkE8`) itself.
+- **A key that a hook swallows is never down for Windows.** That condition first
+  asked `GetAsyncKeyState`. With a hook behind the script's swallowing Alt — what a
+  viewer that keeps the keyboard does — it said Alt was up while Alt was held, and
+  Alt+W went on to the viewer: nothing happened over Radmin, after every test had
+  passed against a stand-in that swallowed only the other keys. Follow the modifiers
+  yourself, down and up (an `InputHook` told of those eight keys and keeping none),
+  and believe Windows about one only until you have seen it let go.
+- **A program that tests a hook must not be the one typing.** Keys the script sent
+  itself reached its `#HotIf` condition before its own `InputHook` had told it of the
+  modifiers: the condition is asked by a sent message, answered ahead of the posted
+  ones, and the thread was busy sending. Sent from another process, as a person's
+  keys are, they arrive in the keyboard's order.
+- **Raw input and a keyboard hook in one process: not with its own window in front.**
+  Once the script had called `RegisterRawInputDevices`, a hook it installed while one
+  of its own windows was the foreground window was never called — hotkeys and
+  `InputHook` both silent — until installed again with another program's window
+  there. Un-registering around the install changed nothing. And raw input reports
+  nothing of a key *sent* by a program that a hook swallowed.
 - **In AutoHotkey a space and a semicolon start a comment even inside a quoted
   string.** A connection named `Line 1 ; spare` cut its own hotkey line in two;
   the real AutoHotkey said so, a text comparison would not have. Escape it: `` `; ``.

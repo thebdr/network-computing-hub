@@ -3478,37 +3478,274 @@ def ahk_key(vk: int) -> str:
 
 # What a key does while the switcher's cards are up, unless next or previous
 # is bound to that key: (virtual key, the call, a word where it wants one).
-AHK_CARD_KEYS = ((0x09, "Step(Down(0x10) ? -1 : 1)", "    ; Tab, back with Shift"),
+AHK_CARD_KEYS = ((0x09, "Step(HeldNow() & 4 ? -1 : 1)", "    ; Tab, back with Shift"),
                  (0x27, "Step(1)", ""), (0x28, "Step(1)", ""),
                  (0x25, "Step(-1)", ""), (0x26, "Step(-1)", ""),
                  (0x0D, "Commit()", "    ; Enter"),
                  (0x1B, "Cancel()", "    ; Escape"))
 
+# What the script keeps of the modifiers, and where its trace goes.
+AHK_STATE = r"""; The modifiers, each with the Alt 1, Ctrl 2, Shift 4 or Win 8 it counts as,
+; and the virtual keys AutoHotkey's hook names them by.
+MODIFIER := Map('LAlt', 1, 'RAlt', 1, 'LCtrl', 2, 'RCtrl', 2, 'AltGr', 2,
+    'LShift', 4, 'RShift', 4, 'LWin', 8, 'RWin', 8)
+HOOK_KEYS := Map(0xA0, 'LShift', 0xA1, 'RShift', 0xA2, 'LCtrl', 0xA3, 'RCtrl',
+    0xA4, 'LAlt', 0xA5, 'RAlt', 0x5B, 'LWin', 0x5C, 'RWin')
+; held: each modifier down, and when it last said so. gone: the ones seen
+; let go that Windows may still call down. hook, raw: what each of the two
+; that are listened to has down. seen: when our hook last saw each go down.
+Mods := {held: Map(), gone: Map(), hook: Map(), raw: Map(), seen: Map(),
+    keys: Map(), front: 0, again: 0, took: 0, listening: false, watch: 0}
+Trace := {file: A_ScriptDir '\rcm-shortcuts.trace', on: false}
+"""
+
 # The script below its keys: the same for every shortcuts.conf.
 AHK_FUNCTIONS = r"""
-; Whether exactly these of Alt 1, Ctrl 2, Shift 4, Win 8 are down, asked
-; of Windows at each press. AutoHotkey's own count of them starts again
-; from none whenever its hook is put back in (see below), which is in
-; the middle of Alt held and W tapped twice.
+; Which of Alt 1, Ctrl 2, Shift 4 and Win 8 are held. Windows alone cannot
+; say: a key that a hook swallows never counts as down for it, and a viewer
+; that keeps the keyboard swallows Alt. Nor can AutoHotkey: its own count
+; starts again from what Windows says whenever its hook is put back in
+; (see StayFirst), which is in the middle of Alt held and W tapped twice.
+; So the modifiers are followed here as they go down and up -- through
+; AutoHotkey's hook, which sees a key before that viewer does while ours
+; is in front of its, and from the keyboard's raw input -- and Windows is
+; believed about one only until either has said it was let go.
+HeldNow() {
+    static WINDOWS := [[1, 0x12, 0x12], [2, 0x11, 0x11], [4, 0x10, 0x10], [8, 0x5B, 0x5C]]
+    bits := 0, forgotten := []
+    for key, since in Mods.held {
+        ; An up can be missed -- at the lock screen, or in the moment
+        ; another program's hook is ahead of ours -- so a key counts for
+        ; 30 s after the last word of it, and one held since before
+        ; another window came forward for 2 s after that.
+        if A_TickCount - since > 30000 || (since < Mods.front && A_TickCount - Mods.front > 2000)
+            forgotten.Push(key)
+        else
+            bits |= MODIFIER[key]
+    }
+    for key in forgotten
+        Mods.held.Delete(key)
+    for one in WINDOWS {
+        if !(Down(one[2]) || Down(one[3])) {
+            if Mods.gone.Has(one[1])
+                Mods.gone.Delete(one[1])
+        } else if !Mods.gone.Has(one[1])
+            bits |= one[1]
+    }
+    return bits
+}
+
+; Whether exactly these are held: asked at each press of a bound key.
 Held(modifiers) {
-    if Down(0x12) != ((modifiers & 1) != 0)
-        return false
-    if Down(0x11) != ((modifiers & 2) != 0)
-        return false
-    if Down(0x10) != ((modifiers & 4) != 0)
-        return false
-    return (Down(0x5B) || Down(0x5C)) = ((modifiers & 8) != 0)
+    bits := HeldNow()
+    if Trace.on && bits && bits != modifiers
+        WriteTrace("a bound key with " ModifierNames(bits) " held: it wants "
+            ModifierNames(modifiers) ", so it is not taken")
+    return bits = modifiers
 }
 
 ; Whether any of them still is: that is what keeps the cards up.
 StillHeld(modifiers) {
-    return ((modifiers & 1) && Down(0x12)) || ((modifiers & 2) && Down(0x11))
-        || ((modifiers & 4) && Down(0x10))
-        || ((modifiers & 8) && (Down(0x5B) || Down(0x5C)))
+    return (HeldNow() & modifiers) != 0
 }
 
+; What Windows says of a key.
 Down(key) {
     return DllCall("GetAsyncKeyState", "Int", key, "Short") < 0
+}
+
+; A modifier went down, by the word of "our hook" or of "the keyboard".
+ModDown(key, by, check := false) {
+    said := by = "our hook" ? Mods.hook : Mods.raw
+    first := !said.Has(key)
+    said[key] := A_TickCount
+    Mods.held[key] := A_TickCount
+    if by = "our hook"
+        Mods.seen[key] := A_TickCount
+    if Mods.gone.Has(MODIFIER[key])
+        Mods.gone.Delete(MODIFIER[key])
+    ; AltGr is Ctrl and Alt to Windows, which adds the Ctrl itself: the
+    ; keyboard only ever says right Alt.
+    if key = "RAlt" && LayoutHasAltGr() {
+        Mods.held["AltGr"] := A_TickCount
+        if Mods.gone.Has(2)
+            Mods.gone.Delete(2)
+    }
+    if !first
+        return      ; the key repeating
+    if Trace.on
+        WriteTrace(key " down, by " by)
+    if check
+        SetTimer(HookSaw.Bind(key, A_TickCount), -40)
+}
+
+ModUp(key, by) {
+    said := by = "our hook" ? Mods.hook : Mods.raw
+    if said.Has(key) {
+        said.Delete(key)
+        if Trace.on
+            WriteTrace(key " up, by " by)
+    }
+    bits := [MODIFIER[key]]
+    if key = "RAlt" && Mods.held.Has("AltGr") {
+        Mods.held.Delete("AltGr")
+        bits.Push(2)
+    }
+    if Mods.held.Has(key)
+        Mods.held.Delete(key)
+    ; Windows may go on saying it is down -- it never saw this, if a hook
+    ; swallowed it -- and is not believed about it until it says "up".
+    still := 0
+    for other, since in Mods.held
+        still |= MODIFIER[other]
+    for bit in bits
+        if !(still & bit)
+            Mods.gone[bit] := true
+}
+
+; The keyboard said a modifier went down. If our hook did not see it go
+; down too, another program's hook is ahead of ours and kept it: ours goes
+; back in front, in time for the key that follows.
+HookSaw(key, when) {
+    if (Mods.seen.Has(key) && Mods.seen[key] >= when - 200) || A_TickCount - Mods.again < 300
+        return
+    if Trace.on
+        WriteTrace(key " down did not come through our hook: another program's is ahead of it. Ours goes back in front")
+    StayFirst()
+}
+
+; The modifiers through AutoHotkey's hook: told of each, keeping none.
+ListenToHook() {
+    watch := InputHook("V L0")      ; V: every key goes on its way; L0: nothing typed is collected
+    watch.KeyOpt("{LShift}{RShift}{LCtrl}{RCtrl}{LAlt}{RAlt}{LWin}{RWin}", "N")
+    watch.OnKeyDown := HookDown
+    watch.OnKeyUp := HookUp
+    watch.Start()
+    Mods.watch := watch
+}
+
+HookDown(watch, vk, sc) {
+    if HOOK_KEYS.Has(vk)
+        ModDown(HOOK_KEYS[vk], "our hook")
+}
+
+HookUp(watch, vk, sc) {
+    if HOOK_KEYS.Has(vk)
+        ModUp(HOOK_KEYS[vk], "our hook")
+}
+
+; And from the keyboard itself: raw input, which is handed to whoever asks
+; for it whatever window is in front.
+ListenToKeyboard() {
+    device := Buffer(8 + A_PtrSize, 0)
+    ; Usage page 1, usage 6: keyboards. 0x100 is RIDEV_INPUTSINK: also
+    ; while another window is in front.
+    NumPut("UShort", 1, "UShort", 6, "UInt", 0x100, "Ptr", A_ScriptHwnd, device)
+    Mods.listening := DllCall("RegisterRawInputDevices", "Ptr", device, "UInt", 1, "UInt", device.Size)
+    if Mods.listening
+        OnMessage(0xFF, KeyboardSaid)
+}
+
+; WM_INPUT: a key as the keyboard sent it. The modifiers are followed; of
+; any other key nothing is kept -- a bound one is noted while tracing.
+KeyboardSaid(wParam, lParam, *) {
+    static data := Buffer(64)
+    static PAIRS := Map(0x10, ["LShift", "RShift"], 0x11, ["LCtrl", "RCtrl"], 0x12, ["LAlt", "RAlt"],
+        0xA0, ["LShift", "LShift"], 0xA1, ["RShift", "RShift"], 0xA2, ["LCtrl", "LCtrl"],
+        0xA3, ["RCtrl", "RCtrl"], 0xA4, ["LAlt", "LAlt"], 0xA5, ["RAlt", "RAlt"],
+        0x5B, ["LWin", "LWin"], 0x5C, ["RWin", "RWin"])
+    Critical(100)
+    size := data.Size, head := 8 + 2 * A_PtrSize
+    if DllCall("GetRawInputData", "Ptr", lParam, "UInt", 0x10000003, "Ptr", data,
+        "UInt*", &size, "UInt", head, "UInt") = 0xFFFFFFFF
+        return
+    if NumGet(data, 0, "UInt") != 1     ; not a keyboard
+        return
+    make := NumGet(data, head, "UShort"), flags := NumGet(data, head + 2, "UShort")
+    vk := NumGet(data, head + 6, "UShort"), up := flags & 1
+    if PAIRS.Has(vk) {
+        ; Right Ctrl and right Alt are told by a flag, right Shift by its scan code.
+        right := vk = 0x10 ? make = 0x36 : (flags & 2) != 0
+        if up
+            ModUp(PAIRS[vk][right ? 2 : 1], "the keyboard")
+        else    ; a key sent by a program comes from no device, and is not checked
+            ModDown(PAIRS[vk][right ? 2 : 1], "the keyboard", NumGet(data, 8, "Ptr") != 0)
+        return
+    }
+    if !Trace.on || !BOUND.Has(vk)
+        return
+    if up {
+        if Mods.keys.Has(vk)
+            Mods.keys.Delete(vk)
+        return
+    }
+    if Mods.keys.Has(vk)
+        return      ; the key repeating
+    Mods.keys[vk] := true
+    bits := HeldNow()
+    if bits || Switcher.up {
+        WriteTrace(BOUND[vk] " down with " (bits ? ModifierNames(bits) : "nothing") " held, by the keyboard"
+            (Switcher.up ? " (the cards are up)" : ""))
+        SetTimer(TakenSince.Bind(BOUND[vk], A_TickCount), -100)
+    }
+}
+
+TakenSince(name, when) {
+    if Mods.took < when - 50
+        WriteTrace(name " was not taken: our hook was not asked for it, or said no (the line above)")
+}
+
+; Whether the layout of the window in front has AltGr: some character is
+; typed with Ctrl and Alt.
+LayoutHasAltGr() {
+    static known := Map()
+    thread := DllCall("GetWindowThreadProcessId", "Ptr", DllCall("GetForegroundWindow", "Ptr"), "Ptr", 0, "UInt")
+    layout := DllCall("GetKeyboardLayout", "UInt", thread, "Ptr")
+    if !known.Has(layout) {
+        found := false
+        for character in [0x20AC, 0x40, 0x5B, 0x5D, 0x7B, 0x7D, 0x5C, 0x7C, 0x7E] {
+            way := DllCall("VkKeyScanExW", "UShort", character, "Ptr", layout, "Short")
+            found := found || (way != -1 && (way & 0x600) = 0x600)
+        }
+        loop 0x250 - 0xA0 {
+            if found
+                break
+            way := DllCall("VkKeyScanExW", "UShort", A_Index + 0x9F, "Ptr", layout, "Short")
+            found := way != -1 && (way & 0x600) = 0x600
+        }
+        known[layout] := found
+    }
+    return known[layout]
+}
+
+; What the script saw, for when a key does not do what it should: written
+; into rcm-shortcuts.trace beside the script for as long as that file
+; exists -- make an empty one, delete it to stop. A modifier going down or
+; up, a bound key pressed with one held, and what was done about it; no
+; other key, and nothing unless asked.
+TraceWanted() {
+    wanted := false
+    try wanted := FileExist(Trace.file) != "" && FileGetSize(Trace.file) < 1000000
+    if wanted && !Trace.on {
+        Trace.on := true
+        Mods.keys := Map()
+        WriteTrace("tracing: the keyboard's raw input is " (Mods.listening ? "listened to" : "refused"))
+    }
+    Trace.on := wanted
+}
+
+WriteTrace(text) {
+    program := "?"
+    try program := WinGetProcessName("A")
+    try FileAppend(FormatTime(, "HH:mm:ss") "." Format("{:03}", A_MSec) "  " text
+        "  [in front: " program "]`n", Trace.file, "UTF-8-RAW")
+}
+
+; A key of ours was taken, and for what.
+Took(what) {
+    Mods.took := A_TickCount
+    if Trace.on
+        WriteTrace("taken: " what)
 }
 
 ; Alt or Win let go with nothing typed opens the window's menu or the
@@ -3520,6 +3757,7 @@ Blank(modifiers) {
 
 ; A key with a command of its own: rcm does it.
 Rcm(modifiers, command) {
+    Took(command)
     Blank(modifiers)
     Cancel()
     Start(command)
@@ -3543,6 +3781,7 @@ Say(words) {
 ; which goes straight to the session, or the keys still held, which get
 ; the cards. Taps made while waiting for the answer are counted.
 SwitchSession(modifiers, delta) {
+    Took(delta > 0 ? "next" : "previous")
     Blank(modifiers)
     if Switcher.waiting && A_TickCount - Switcher.since < 10000 {
         Switcher.steps += delta
@@ -3701,6 +3940,7 @@ ShowCards(cards, live, chosen) {
 
 ; Move the choice among the live sessions; the others are for clicking.
 Step(delta) {
+    Took("a step among the cards")
     Blank(Switcher.modifiers)
     count := Switcher.live.Length
     if !count
@@ -3788,18 +4028,34 @@ Dim(colour) {
 
 ; Hooks are called newest first, and a program that keeps the keyboard
 ; puts its own in when it takes it. So ours goes in again a moment after
-; any window comes to the front, and once more for a program slow about it.
+; any window comes to the front, and once more for a program slow about it
+; -- and whenever the keyboard says a modifier went down that our hook did
+; not see (HookSaw).
 WindowCameForward(hook, event, hwnd, object, child, thread, time) {
+    Mods.front := A_TickCount
     SetTimer(StayFirst, -150)
     SetTimer(StayFirstLate, -700)
 }
 
 StayFirst() {
-    InstallKeybdHook(true, true)
+    Mods.again := A_TickCount
+    ; Not with a window of this script in front (its tray menu, say):
+    ; there is nobody to get ahead of, and a hook put in then is never
+    ; called -- measured: once a process has asked for raw input, its hook
+    ; installed while its own window is in front sees no key until it is
+    ; installed again with another program's window there.
+    if !WinActive("ahk_pid " ProcessExist())
+        InstallKeybdHook(true, true)
 }
 
 StayFirstLate() {
-    InstallKeybdHook(true, true)
+    StayFirst()
+}
+
+; The lock screen, or a prompt for permission, took the keyboard: what was
+; held is let go there, unseen.
+DesktopChanged(hook, event, hwnd, object, child, thread, time) {
+    Mods.held := Map(), Mods.hook := Map(), Mods.raw := Map()
 }
 
 ReloadWhenRewritten() {
@@ -3824,13 +4080,24 @@ def ahk_script(keys: bool = True) -> tuple[str, int, list[str]]:
     is bring a live session's window forward, having been told which:
     starting rcm for that costs its start-up time on every switch.
 
-    Three things in the script were measured against a stand-in viewer, not
-    assumed. Polling the foreground window lost the race with the viewer's
-    hook; the foreground event, acted on 150 ms and again 700 ms later, won
-    it. A hook put back in forgets which modifiers are held, so ^!key
-    hotkeys missed the second tap of a held Alt; hence *key hotkeys under a
-    condition that asks Windows. And a space before a semicolon starts a
-    comment even inside a quoted string.
+    What in the script was measured against a stand-in viewer, not assumed.
+    Polling the foreground window lost the race with the viewer's hook; the
+    foreground event, acted on 150 ms and again 700 ms later, won it. A
+    hook put back in forgets which modifiers are held, so ^!key hotkeys
+    missed the second tap of a held Alt; hence *key hotkeys under a
+    condition of the script's own. That condition cannot ask Windows: a
+    modifier swallowed by the hook behind ours never counted as down for
+    GetAsyncKeyState, and the key that followed went past the script to the
+    viewer -- which is how it failed over Radmin. So the script follows the
+    modifiers itself, by AutoHotkey's hook and by the keyboard's raw input.
+    Raw input has its own trap: once a process has asked for it, a hook it
+    installs while one of its own windows is in front is never called, so
+    the hook is not put back in then. And a space before a semicolon starts
+    a comment even inside a quoted string.
+
+    Not measured, and what `rcm-shortcuts.trace` is for: whether raw input
+    reports a key from the keyboard that a hook AHEAD of ours swallowed. A
+    key sent by a program it does not report then.
     """
     plan, problems = hotkey_plan() if keys else ([], [])
     labels = {tuple(args): name for _id, name, args, _b in shortcut_actions()}
@@ -3848,6 +4115,10 @@ def ahk_script(keys: bool = True) -> tuple[str, int, list[str]]:
          if way in caps]
         + ["Tab and the arrows move", "Enter switches", "Esc cancels",
            "click a card to pick it"])
+    names: dict[int, str] = {}
+    for _args, binding, (_mods, vk) in plan:
+        names.setdefault(vk, key_cap(binding))
+    bound = ", ".join(f"{vk:#04x}, {ahk_quote(name)}" for vk, name in names.items())
     lines = [
         "; Written by `rcm shortcuts ahk` from shortcuts.conf -- do not edit.",
         "; Change a key in the manager, or in shortcuts.conf and then run",
@@ -3868,10 +4139,22 @@ def ahk_script(keys: bool = True) -> tuple[str, int, list[str]]:
         "Switcher := {up: false, waiting: false, asked: 0, since: 0, file: '',",
         "    modifiers: 0, steps: 0, cards: [], live: [], chosen: -1, tiles: [],",
         "    window: 0}",
+        *AHK_STATE.splitlines(),
+        "; The bound keys, by name: for the trace.",
+        f"BOUND := Map({bound})",
+        "A_MaxHotkeysPerInterval := 500      ; a key held down repeats 30 times a second",
+        "ListenToHook()",
+        "ListenToKeyboard()",
+        "TraceWanted()",
+        "SetTimer(TraceWanted, 2000)",
         "SetTimer(ReloadWhenRewritten, 2000)",
         "; 3 is EVENT_SYSTEM_FOREGROUND: another window came to the front.",
         'DllCall("SetWinEventHook", "UInt", 3, "UInt", 3, "Ptr", 0, "Ptr", '
         'CallbackCreate(WindowCameForward, "F"), "UInt", 0, "UInt", 0, '
+        '"UInt", 0, "Ptr")',
+        "; 0x20 is EVENT_SYSTEM_DESKTOPSWITCH: the lock screen, or back from it.",
+        'DllCall("SetWinEventHook", "UInt", 0x20, "UInt", 0x20, "Ptr", 0, "Ptr", '
+        'CallbackCreate(DesktopChanged, "F"), "UInt", 0, "UInt", 0, '
         '"UInt", 0, "Ptr")',
         "",
     ]
@@ -3990,7 +4273,10 @@ def shortcuts_install() -> tuple[int, list[str]]:
     to move, let go to switch, click a card to pick it. From then on the
     script holds the keys and no agent runs; it is written again on every
     save and reloads itself. Run it as the viewer runs (as administrator,
-    if it does). Delete the file to go back to the agent.
+    if it does). Delete the file to go back to the agent. If a key does
+    nothing there, make an empty file rcm-shortcuts.trace beside the
+    script: while it exists the script writes into it what it saw of Alt,
+    Ctrl, Shift and Win and of the bound keys, and what it did.
     """
     if not PLATFORM.system_shortcuts:
         raise PlatformError("system shortcuts are not available on "

@@ -11,6 +11,7 @@ ui.conf
 workspaces.conf
 backups.conf
 rcm-shortcuts.ahk
+rcm-shortcuts.trace
 
 # Generated output
 export/
