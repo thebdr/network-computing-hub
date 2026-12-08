@@ -581,20 +581,28 @@ brings the switcher with it:
 rcm shortcuts ahk [file]
 ```
 
-writes `rcm-shortcuts.ahk` from shortcuts.conf, for AutoHotkey to run. While that file
-exists it is the keyboard side and the agent is not used: writing it stops the agent
-and its start at logon (delete the file and `rcm shortcuts install` to go back). The
+writes `rcm-shortcuts.ahk` from shortcuts.conf and starts AutoHotkey on it. While that
+file exists it is the keyboard side and the agent is not used: writing it stops the
+agent, and the agent's start at logon becomes the script's — the same `Run` value, now
+AutoHotkey with the file (delete the file and `rcm shortcuts install` to go back).
+`rcm shortcuts install`, and every save in the manager, start it again if it is not
+running. rcm looks for AutoHotkey v2 by name — the Store edition's `AutoHotkeyV2.exe`,
+then where its installer puts it — and says so when it finds none; a file given to
+`ahk` by another name is only written. The
 script takes the keys with a hook of its own, put in again a moment after every change
 of foreground window so that it is the newest and so the first to be called. Which of
 Alt, Ctrl, Shift and Win are held it follows itself, as they go down and up — through
 that hook, and from the keyboard's raw input — because Windows cannot be asked: a
 viewer that keeps the keyboard swallows Alt, and a swallowed key is never down for
-Windows. Start AutoHotkey the way the viewer is started — as administrator if the
-viewer is, or it sees nothing while that window is in front. The file follows the
+Windows. AutoHotkey must run the way the viewer does: rcm starts it as rcm itself
+runs, which is how it starts the viewer too, but beside a viewer started as
+administrator from somewhere else it sees nothing while that window is in front —
+start the file as administrator yourself then. The file follows the
 keys: saving a
 shortcut in the manager, or `rcm shortcuts install`, writes it again and a running
-script reloads itself; `remove` leaves it holding none, and `list` says whether
-AutoHotkey is running it. Since the hook comes before Windows too, a key the shell
+script reloads itself; `remove` leaves it holding none and takes the logon entry
+away, and `list` says whether AutoHotkey is running it and what starts at logon.
+Since the hook comes before Windows too, a key the shell
 refuses to `RegisterHotKey` (`Win+R`) does work this way.
 
 Next and previous are the switcher, as on Linux. Hold the modifiers and the cards come
@@ -632,8 +640,10 @@ standing in for sessions and a script standing in for rcm: the cards up 0.2 s af
 the key and the window in front still in front; next, previous, Tab, Shift+Tab and
 the arrows moving the choice and wrapping; letting go, Enter and a click each going
 to the right window; Esc and a card that is not running each doing what they should;
-two taps counted while rcm was still answering. Not measured: Radmin itself, and the
-keys under your fingers. Nor a viewer whose hook is *ahead* of the script's — one
+two taps counted while rcm was still answering. A day's trace from a real keyboard,
+in ordinary windows: every modifier, down and up, reported by the hook and by raw
+input within a millisecond or two of each other, and the three keys taken with Alt
+held. Not measured: Radmin itself. Nor a viewer whose hook is *ahead* of the script's — one
 that puts its own back in without a change of window. For that the script puts its
 hook in again when the keyboard's raw input reports a modifier its hook did not see;
 whether raw input does report a key from the keyboard that another hook swallowed
@@ -785,6 +795,19 @@ Things that cost real time, kept here so they cost you less:
   `InputHook` both silent — until installed again with another program's window
   there. Un-registering around the install changed nothing. And raw input reports
   nothing of a key *sent* by a program that a hook swallowed.
+- **A script that nobody starts holds no key after a restart.** `rcm shortcuts ahk`
+  once only wrote the file, and took the agent's logon entry away because the script
+  was to hold the keys. After the next restart nothing ran the script, an agent that
+  was started held the same keys — everywhere but over a viewer — and the trace
+  that was to say why the keys failed over Radmin had not one line from that day on:
+  the script had never been asked. Whatever writes the script starts it, and owns
+  its start at logon.
+- **AltGr's extra Ctrl is the left one to a hook and the right one to raw input.**
+  Windows adds a Ctrl to the right Alt of a layout that has AltGr. A day's trace from
+  a real keyboard showed the script's hook told of `LCtrl` and raw input of a Ctrl
+  flagged as the right one, in the same millisecond. Compared key by key, that read
+  as "a modifier our hook did not see" and put the hook in again on every AltGr;
+  compared modifier by modifier it is the same Ctrl.
 - **In AutoHotkey a space and a semicolon start a comment even inside a quoted
   string.** A connection named `Line 1 ; spare` cut its own hotkey line in two;
   the real AutoHotkey said so, a text comparison would not have. Escape it: `` `; ``.
