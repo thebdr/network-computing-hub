@@ -1022,6 +1022,28 @@ class WindowsNative:
                 pass
         return False
 
+    # Where AutoHotkey v2 is found: the Store edition's alias, then where
+    # its installer puts it for everyone, or for one user.
+    _AUTOHOTKEY = (r"%LOCALAPPDATA%\Microsoft\WindowsApps\AutoHotkeyV2.exe",
+                   r"%ProgramFiles%\AutoHotkey\v2\AutoHotkey64.exe",
+                   r"%ProgramFiles%\AutoHotkey\v2\AutoHotkey32.exe",
+                   r"%LOCALAPPDATA%\Programs\AutoHotkey\v2\AutoHotkey64.exe",
+                   r"%LOCALAPPDATA%\Programs\AutoHotkey\v2\AutoHotkey32.exe")
+
+    def autohotkey(self) -> str:
+        """The AutoHotkey v2 program on this PC, or "".
+
+        Named, not left to whatever opens an .ahk file: that may be
+        version 1, an editor, or nothing -- measured on a PC with the Store
+        edition, where `assoc .ahk` knows of no program at all.
+        """
+        places = [shutil.which("AutoHotkeyV2.exe")] + [
+            os.path.expandvars(place) for place in self._AUTOHOTKEY]
+        # lexists: the Store edition's is an alias, which not every Python's
+        # exists() can follow.
+        return next((str(Path(place)) for place in places
+                     if place and os.path.lexists(place)), "")
+
     def command_line(self, argv: list[str]) -> str:
         """argv as one command line that Explorer, or AutoHotkey, can start.
 

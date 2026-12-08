@@ -125,6 +125,8 @@ class FakeWindows:
         self.presses = []           # what hotkey_agent_run fires
         self.acted = threading.Event()
         self.scripts = set()        # the script files AutoHotkey is running
+        self.ahk = r"C:\ahk\AutoHotkey64.exe"       # "" where it is not installed
+        self.at_logon = None
 
     def hotkey_for(self, binding):
         return binding_to_hotkey(binding, US_LAYOUT)
@@ -147,10 +149,20 @@ class FakeWindows:
 
     def hotkey_autostart(self, argv):
         self.calls.append(("autostart", argv))
+        self.at_logon = argv
+
+    def hotkey_autostart_command(self):
+        return self.command_line(self.at_logon) if self.at_logon else ""
+
+    def autohotkey(self):
+        return self.ahk
 
     def spawn_detached(self, argv, env=None):
         self.calls.append(("spawn", argv))
-        self.running = self.starts
+        if argv[-1] == "agent":
+            self.running = self.starts
+        elif self.starts:
+            self.scripts.add(Path(argv[-1]))
 
     def hotkey_agent_run(self, combos, fired):
         self.calls.append(("run", combos))
@@ -340,18 +352,68 @@ prev = <Ctrl><Alt><Super>q
         self.windows.taken = {self.FOCUS, self.NEXT, self.PREV}
         self.assertEqual(rcm.shortcuts_install(), (3, []))
         self.assertFalse(self.windows.running)
-        self.assertEqual(self.windows.calls, [("stop",), ("autostart", None)])
+        started = [self.windows.ahk, str(self.script)]
+        self.assertEqual(self.windows.calls, [
+            ("stop",), ("autostart", started), ("spawn", started)])
         self.assertEqual(rcm.ahk_keys_held(self.script), 3)
+
+    def test_with_the_script_autohotkey_is_started_on_it_now_and_at_logon(self):
+        # Left to its owner to start, it ran until the PC restarted: after
+        # that nothing held the keys over a viewer, and nothing said so.
+        self.script.write_text("", encoding="utf-8")
+        self.assertEqual(rcm.shortcuts_install(), (3, []))
+        self.assertEqual(self.windows.scripts, {self.script})
+        self.assertEqual(self.windows.at_logon,
+                         [self.windows.ahk, str(self.script)])
+        self.assertTrue(rcm.shortcuts_installed())
+        # Running already, it reloads by itself: it is not started twice.
+        self.windows.calls.clear()
+        self.assertEqual(rcm.shortcuts_install(), (3, []))
+        self.assertEqual(self.names("spawn"), [])
+        self.assertEqual(self.windows.at_logon,
+                         [self.windows.ahk, str(self.script)])
+
+    def test_with_the_script_and_no_autohotkey_it_is_said(self):
+        self.script.write_text("", encoding="utf-8")
+        self.windows.ahk = ""
+        self.windows.at_logon = rcm.agent_argv()        # from before the script
+        count, warnings = rcm.shortcuts_install()
+        self.assertEqual(count, 3)
+        self.assertEqual(warnings, [
+            f"AutoHotkey v2 was not found: start {self.script} with it "
+            "yourself, now and at every logon"])
+        self.assertEqual(self.names("spawn"), [])
+        self.assertIsNone(self.windows.at_logon)        # no agent beside it
+        self.assertFalse(rcm.shortcuts_installed())
+
+    def test_with_the_script_an_autohotkey_that_does_not_come_up_is_reported(self):
+        self.script.write_text("", encoding="utf-8")
+        self.windows.starts = False
+        count, warnings = rcm.agent_install(wait_seconds=0.2)
+        self.assertEqual(count, 3)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("AutoHotkey did not start the script -- run `", warnings[0])
+        self.assertIn(f"{self.script}` to see why", warnings[0])
+
+    def test_with_the_script_and_no_key_bound_nothing_is_started(self):
+        self.script.write_text("", encoding="utf-8")
+        rcm.SHORTCUTS.write_text("[global]\nfocus =\n", encoding="utf-8")
+        self.windows.at_logon = [self.windows.ahk, str(self.script)]
+        self.assertEqual(rcm.shortcuts_install(), (0, []))
+        self.assertEqual(self.names("spawn"), [])
+        self.assertIsNone(self.windows.at_logon)
 
     def test_with_the_script_installed_means_autohotkey_is_running_it(self):
         self.script.write_text("", encoding="utf-8")
-        rcm.shortcuts_install()
+        self.windows.starts = False
+        rcm.agent_install(wait_seconds=0.2)
         self.windows.running = True             # an agent is beside the point
         self.assertFalse(rcm.shortcuts_installed())
         self.windows.scripts = {self.script}
         self.assertTrue(rcm.shortcuts_installed())
         rcm.shortcuts_remove()                  # still running, holding none
         self.assertFalse(rcm.shortcuts_installed())
+        self.assertIsNone(self.windows.at_logon)
 
     def test_with_the_script_install_and_list_speak_of_autohotkey(self):
         self.script.write_text("", encoding="utf-8")
@@ -359,20 +421,42 @@ prev = <Ctrl><Alt><Super>q
         with contextlib.redirect_stdout(said), \
                 mock.patch.object(rcm, "run_gsettings", lambda *args: ""):
             self.assertEqual(rcm.main(["shortcuts", "install"]), 0)
-            self.windows.scripts = {self.script}
             self.assertEqual(rcm.main(["shortcuts", "list"]), 0)
             # A key changed in shortcuts.conf and not yet written to the script.
             rcm.SHORTCUTS.write_text(self.CONF.replace("<Super>w", "<Alt>w"),
                                      encoding="utf-8")
             self.assertEqual(rcm.main(["shortcuts", "list"]), 0)
+            # And AutoHotkey ended from its tray icon.
+            self.windows.scripts = set()
+            self.assertEqual(rcm.main(["shortcuts", "list"]), 0)
         said = said.getvalue()
         self.assertIn(f"3 shortcut(s) written to {self.script}, which holds them "
                       "in place of the hotkey agent", said)
-        self.assertIn("AutoHotkey is not running it: start the file", said)
-        self.assertEqual(said.count("[in the AutoHotkey script]"), 5)
-        self.assertEqual(said.count("[not in the AutoHotkey script: "), 1)
-        self.assertEqual(said.count(f"AutoHotkey script: {self.script}; running"), 2)
+        self.assertIn("AutoHotkey is running it and reloads it by itself; it "
+                      "starts at every logon", said)
+        self.assertEqual(said.count("[in the AutoHotkey script]"), 7)
+        self.assertEqual(said.count("[not in the AutoHotkey script: "), 2)
+        logon = subprocess.list2cmdline([self.windows.ahk, str(self.script)])
+        self.assertEqual(said.count(f"AutoHotkey script: {self.script}; running; "
+                                    f"at logon: {logon}"), 2)
+        self.assertEqual(said.count(
+            f"AutoHotkey script: {self.script}; not running -- `rcm shortcuts "
+            f"install` starts it; at logon: {logon}"), 1)
         self.assertNotIn("hotkey agent:", said)
+
+    def test_with_the_script_an_install_that_cannot_start_it_says_so(self):
+        self.script.write_text("", encoding="utf-8")
+        self.windows.ahk = ""
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said), \
+                mock.patch.object(rcm, "run_gsettings", lambda *args: ""):
+            self.assertEqual(rcm.main(["shortcuts", "install"]), 0)
+            self.assertEqual(rcm.main(["shortcuts", "list"]), 0)
+        said = said.getvalue()
+        self.assertIn("  warning: AutoHotkey v2 was not found: start ", said)
+        self.assertIn("AutoHotkey is not running it: start the file", said)
+        self.assertIn(f"AutoHotkey script: {self.script}; not running -- `rcm "
+                      "shortcuts install` starts it; at logon: not started", said)
 
     def test_remove_leaves_the_script_holding_no_keys(self):
         rcm.write_ahk_script()
@@ -604,10 +688,16 @@ workspace:Night shift = <Ctrl><Alt>n
         self.assertIn("warning: Q (rcm: previous active session) cannot be",
                       said.getvalue())
         # Only the file in its usual place follows the keys afterwards, and
-        # only it takes them over from the agent.
+        # only it takes them over from the agent: rcm starts AutoHotkey on
+        # that one, now and at logon.
         self.assertEqual(said.getvalue().count("is written again when the keys change"), 1)
         self.assertEqual(said.getvalue().count("the hotkey agent is not used"), 1)
-        self.assertEqual(self.windows.calls, [("stop",), ("autostart", None)])
+        self.assertEqual(said.getvalue().count(
+            "AutoHotkey is running it and reloads it by itself; it starts at "
+            "every logon"), 1)
+        started = [self.windows.ahk, str(self.script)]
+        self.assertEqual(self.windows.calls, [
+            ("stop",), ("autostart", started), ("spawn", started)])
         self.assertEqual(self.script.read_text(encoding="utf-8"), rcm.ahk_script()[0])
         self.assertEqual(elsewhere.read_text(encoding="utf-8"), rcm.ahk_script()[0])
         self.assertEqual(sorted(p.name for p in Path(self.folder.name).iterdir()),
@@ -902,23 +992,28 @@ class RealWindowsHotkeys(unittest.TestCase):
         self.assertEqual(self.windows.hotkey_autostart_command(), "")
         self.windows.hotkey_autostart(None)             # twice is not an error
 
+    def test_autohotkey_is_looked_for_where_it_installs_itself(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        program = Path(folder.name) / "AutoHotkey64.exe"
+        program.write_bytes(b"")
+        with mock.patch.object(rcm_platform.shutil, "which", lambda name: None), \
+                mock.patch.dict(os.environ, {"RCM_TEST_PROGRAMS": folder.name}):
+            self.windows._AUTOHOTKEY = (r"%RCM_TEST_NOWHERE%\AutoHotkey64.exe",
+                                        r"%RCM_TEST_PROGRAMS%\AutoHotkey32.exe",
+                                        r"%RCM_TEST_PROGRAMS%\AutoHotkey64.exe")
+            self.assertEqual(self.windows.autohotkey(), str(program))
+            self.windows._AUTOHOTKEY = self.windows._AUTOHOTKEY[:2]
+            self.assertEqual(self.windows.autohotkey(), "")
+        # On the path, as the Store edition's alias is, it is found first.
+        with mock.patch.object(rcm_platform.shutil, "which",
+                               lambda name: str(program) if name == "AutoHotkeyV2.exe" else None):
+            self.assertEqual(self.windows.autohotkey(), str(program))
 
-def autohotkey_v2():
-    """The AutoHotkey v2 program on this PC, or None."""
-    if sys.platform != "win32":
-        return None
-    import shutil
-    places = [shutil.which("AutoHotkeyV2.exe")] + [
-        os.path.expandvars(place) for place in (
-            r"%LOCALAPPDATA%\Microsoft\WindowsApps\AutoHotkeyV2.exe",
-            r"%ProgramFiles%\AutoHotkey\v2\AutoHotkey64.exe",
-            r"%ProgramFiles%\AutoHotkey\v2\AutoHotkey32.exe")]
-    # lexists: the Store edition's is an alias, which exists() cannot follow.
-    return next((place for place in places if place and os.path.lexists(place)),
-                None)
 
-
-AUTOHOTKEY = autohotkey_v2()
+# The AutoHotkey v2 program on this PC, as rcm finds it to start the script.
+AUTOHOTKEY = (rcm_platform.WindowsNative().autohotkey()
+              if sys.platform == "win32" else "")
 
 
 @unittest.skipUnless(AUTOHOTKEY, "AutoHotkey v2 is not installed")

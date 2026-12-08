@@ -3333,7 +3333,8 @@ def agent_install(wait_seconds: float = 15.0) -> tuple[int, list[str]]:
 
     Held by the agent, (re)started and set to start at logon -- or, with
     nothing left to hold, not to run at all. Where the AutoHotkey script
-    exists it holds them instead: it is written again, and no agent runs.
+    exists it holds them instead: it is written again, AutoHotkey is
+    started on it and set to start at logon, and no agent runs.
     """
     # The old agent goes first: what it holds would look taken to the check
     # below, and it reads shortcuts.conf only when it starts.
@@ -3345,11 +3346,7 @@ def agent_install(wait_seconds: float = 15.0) -> tuple[int, list[str]]:
         # agent's hotkeys: beside the script an agent would hold them for
         # nothing.
         _dest, count, warnings = write_ahk_script()
-        try:
-            PLATFORM.hotkey_autostart(None)
-        except OSError as problem:
-            warnings.append(f"the agent still starts at logon: {problem}")
-        return count, warnings
+        return count, warnings + script_start(count, wait_seconds)
     plan, warnings = hotkey_plan()
     free = 0
     for _args, binding, combo in plan:
@@ -3373,6 +3370,41 @@ def agent_install(wait_seconds: float = 15.0) -> tuple[int, list[str]]:
             return 0, warnings
         time.sleep(0.05)
     return free, warnings
+
+
+def script_start(keys: int, wait_seconds: float = 15.0) -> list[str]:
+    """Have AutoHotkey run the script, now and at every logon; what stands
+    in the way of that, as warnings.
+
+    The logon entry is the agent's own, which the script replaces. Without
+    it the keys lasted until the PC restarted: nothing started the script
+    again, and an agent that did start held them where no viewer was in
+    front -- so the keys worked everywhere but over the viewer the script
+    was written for. A script holding no key is neither started nor kept
+    for logon; a running copy reloads, and holds none.
+    """
+    program = PLATFORM.autohotkey() if keys else ""
+    argv = [program, str(AHK_SCRIPT)] if program else None
+    warnings = []
+    try:
+        PLATFORM.hotkey_autostart(argv)
+    except OSError as problem:
+        warnings.append(f"not set to start at logon: {problem}" if argv else
+                        f"the agent still starts at logon: {problem}")
+    if not keys or PLATFORM.script_running(AHK_SCRIPT):
+        return warnings
+    if not argv:
+        return warnings + ["AutoHotkey v2 was not found: start "
+                           f"{AHK_SCRIPT} with it yourself, now and at "
+                           "every logon"]
+    spawn_detached(argv)
+    deadline = time.time() + wait_seconds
+    while not PLATFORM.script_running(AHK_SCRIPT):
+        if time.time() > deadline:
+            return warnings + ["AutoHotkey did not start the script -- run `"
+                               f"{subprocess.list2cmdline(argv)}` to see why"]
+        time.sleep(0.05)
+    return warnings
 
 
 def agent_remove() -> int:
@@ -4249,6 +4281,16 @@ def shortcuts_installed() -> bool:
         run_gsettings("get", GS_LIST, "custom-list")))
 
 
+def script_state() -> str:
+    """The AutoHotkey script in a line: whether it runs, and at logon."""
+    if not PLATFORM.script_running(AHK_SCRIPT):
+        return "AutoHotkey is not running it: start the file with AutoHotkey v2"
+    at_logon = AHK_SCRIPT.name in PLATFORM.hotkey_autostart_command()
+    return ("AutoHotkey is running it and reloads it by itself; it "
+            + ("starts at every logon" if at_logon else
+               "is not set to start at logon"))
+
+
 @help_topic("shortcuts", "System-wide keyboard shortcuts",
             ("shortcut", "hotkey", "keys", "win", "super", "agent"),
             section="Setup")
@@ -4276,9 +4318,11 @@ def shortcuts_install() -> tuple[int, list[str]]:
     keys of next or previous and the cards come up -- live sessions, then
     the connections with a key of their own that are not running -- tap
     to move, let go to switch, click a card to pick it. From then on the
-    script holds the keys and no agent runs; it is written again on every
-    save and reloads itself. Run it as the viewer runs (as administrator,
-    if it does). Delete the file to go back to the agent. If a key does
+    script holds the keys and no agent runs: rcm starts AutoHotkey on it,
+    now and at every logon, writes it again on every save, and it reloads
+    itself. A viewer that runs as administrator is out of its reach unless
+    AutoHotkey does too: then start the file that way yourself. Delete the
+    file to go back to the agent. If a key does
     nothing there, make an empty file rcm-shortcuts.trace beside the
     script: while it exists the script writes into it what it saw of Alt,
     Ctrl, Shift and Win and of the bound keys, and what it did.
@@ -4970,9 +5014,11 @@ def main(argv: list[str]) -> int:
                                  "or changed since it was written")
                     print(f"  {binding:22} {name:28} [{state}]")
                 running = PLATFORM.script_running(AHK_SCRIPT)
+                starts = PLATFORM.hotkey_autostart_command()
                 print(f"AutoHotkey script: {AHK_SCRIPT}; "
                       + ("running" if running else
-                         "not running -- start it with AutoHotkey v2"))
+                         "not running -- `rcm shortcuts install` starts it")
+                      + f"; at logon: {starts or 'not started'}")
                 return 0
             if PLATFORM.hotkey_agent:
                 running = PLATFORM.hotkey_agent_running()
@@ -5010,10 +5056,7 @@ def main(argv: list[str]) -> int:
             if PLATFORM.hotkey_agent and AHK_SCRIPT.is_file():
                 print(f"{n} shortcut(s) written to {AHK_SCRIPT}, which holds "
                       "them in place of the hotkey agent")
-                print("AutoHotkey is running it and reloads it by itself"
-                      if PLATFORM.script_running(AHK_SCRIPT) else
-                      "AutoHotkey is not running it: start the file with "
-                      "AutoHotkey v2")
+                print(script_state())
             else:
                 print(f"{n} shortcut(s) registered with {PLATFORM.shortcut_host}")
                 if PLATFORM.hotkey_agent and n:
@@ -5033,23 +5076,30 @@ def main(argv: list[str]) -> int:
                                     f"here {PLATFORM.shortcut_host} holds "
                                     "the keys")
             dest, count, problems = write_ahk_script(rest[1] if rest[1:] else None)
-            for problem in problems:
-                print(f"  warning: {problem}")
-            print(f"{count} shortcut(s) written to {dest}")
-            print("run it with AutoHotkey v2, started the way the programs it "
-                  "must get ahead of are\n(as administrator, if they are); "
-                  "it holds the keys and shows the switcher")
-            if dest.resolve() != AHK_SCRIPT.resolve():
-                print(f"only {AHK_SCRIPT} is written again when the keys change")
-            else:
+            ours = dest.resolve() == AHK_SCRIPT.resolve()
+            if ours:
                 # The script has the keys now: an agent beside it would hold
                 # them for nothing.
                 if not PLATFORM.hotkey_agent_stop():
-                    print("  warning: the running hotkey agent did not stop; "
-                          "end it from Task Manager")
-                PLATFORM.hotkey_autostart(None)
-                print("the hotkey agent is not used while this file exists; "
-                      "delete it to go back")
+                    problems.append("the running hotkey agent did not stop; "
+                                    "end it from Task Manager")
+                problems += script_start(count)
+            for problem in problems:
+                print(f"  warning: {problem}")
+            print(f"{count} shortcut(s) written to {dest}")
+            if not ours:
+                print("run it with AutoHotkey v2; it holds the keys and shows "
+                      "the switcher")
+                print(f"only {AHK_SCRIPT} is written again when the keys "
+                      "change, and started by rcm")
+                return 0
+            print(script_state())
+            print("it holds the keys and shows the switcher. A program that "
+                  "runs as administrator is out of\nits reach unless "
+                  "AutoHotkey runs as administrator too: then start the "
+                  "file that way yourself")
+            print("the hotkey agent is not used while this file exists; "
+                  "delete it to go back")
             return 0
         print(f"unknown shortcuts subcommand: {sub}", file=sys.stderr)
         return 2
