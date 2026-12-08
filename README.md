@@ -785,6 +785,12 @@ Things that cost real time, kept here so they cost you less:
   `InputHook` both silent — until installed again with another program's window
   there. Un-registering around the install changed nothing. And raw input reports
   nothing of a key *sent* by a program that a hook swallowed.
+- **AltGr's extra Ctrl is the left one to a hook and the right one to raw input.**
+  Windows adds a Ctrl to the right Alt of a layout that has AltGr. A day's trace from
+  a real keyboard showed the script's hook told of `LCtrl` and raw input of a Ctrl
+  flagged as the right one, in the same millisecond. Compared key by key, that read
+  as "a modifier our hook did not see" and put the hook in again on every AltGr;
+  compared modifier by modifier it is the same Ctrl.
 - **In AutoHotkey a space and a semicolon start a comment even inside a quoted
   string.** A connection named `Line 1 ; spare` cut its own hotkey line in two;
   the real AutoHotkey said so, a text comparison would not have. Escape it: `` `; ``.

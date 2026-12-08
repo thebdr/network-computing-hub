@@ -3561,11 +3561,13 @@ ModDown(key, by, check := false) {
     said[key] := A_TickCount
     Mods.held[key] := A_TickCount
     if by = "our hook"
-        Mods.seen[key] := A_TickCount
+        Mods.seen[MODIFIER[key]] := A_TickCount
     if Mods.gone.Has(MODIFIER[key])
         Mods.gone.Delete(MODIFIER[key])
-    ; AltGr is Ctrl and Alt to Windows, which adds the Ctrl itself: the
-    ; keyboard only ever says right Alt.
+    ; AltGr is Ctrl and Alt to Windows, which adds the Ctrl itself. Both
+    ; listeners are told of that Ctrl -- measured: the hook as the left one,
+    ; raw input as the right -- but not by every layout's driver, so it is
+    ; counted here as well.
     if key = "RAlt" && LayoutHasAltGr() {
         Mods.held["AltGr"] := A_TickCount
         if Mods.gone.Has(2)
@@ -3605,9 +3607,12 @@ ModUp(key, by) {
 
 ; The keyboard said a modifier went down. If our hook did not see it go
 ; down too, another program's hook is ahead of ours and kept it: ours goes
-; back in front, in time for the key that follows.
+; back in front, in time for the key that follows. Seen means that
+; modifier, by either of its keys: the Ctrl that Windows adds to AltGr is
+; the left one to the hook and the right one to raw input.
 HookSaw(key, when) {
-    if (Mods.seen.Has(key) && Mods.seen[key] >= when - 200) || A_TickCount - Mods.again < 300
+    bit := MODIFIER[key]
+    if (Mods.seen.Has(bit) && Mods.seen[bit] >= when - 200) || A_TickCount - Mods.again < 300
         return
     if Trace.on
         WriteTrace(key " down did not come through our hook: another program's is ahead of it. Ours goes back in front")

@@ -1005,6 +1005,13 @@ ModDown("RAlt", "the keyboard")
 Out("right alt", (Ask("now") = (LayoutHasAltGr() ? 3 : 1)) " " (Mods.held.Has("AltGr") = LayoutHasAltGr()))
 ModUp("RAlt", "the keyboard")
 Out("right alt up", Ask("now"))
+; The Ctrl that Windows adds to AltGr is the left one to the hook and the
+; right one to the keyboard: it was seen, and no hook is put back in.
+ModDown("LCtrl", "our hook"), ModDown("RCtrl", "the keyboard")
+again := Mods.again
+HookSaw("RCtrl", A_TickCount)
+Out("altgr's ctrl was seen", Mods.again = again)
+ModUp("LCtrl", "our hook"), ModUp("RCtrl", "the keyboard")
 ; The trace: nothing without its file, a line with it.
 Trace.file := A_ScriptDir "\trace.txt"
 TraceWanted()
@@ -1026,7 +1033,7 @@ Ask("held", 1)
             "alt down=1", "and ctrl=3", "alt up=2", "exactly ctrl=1 0 0",
             "still=1 0", "none=0", "one shift left=4", "old=0 0",
             "just switched=8", "switched a while ago=0", "right alt=1 1",
-            "right alt up=0", "untraced=0 0"])
+            "right alt up=0", "altgr's ctrl was seen=1", "untraced=0 0"])
         # Twice down is the key repeating, and nothing held is nothing to say.
         traced = [line.split("  ")[1] for line in
                   (folder / "trace.txt").read_text(encoding="utf-8").splitlines()]
