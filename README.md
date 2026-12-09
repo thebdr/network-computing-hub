@@ -802,6 +802,17 @@ Things that cost real time, kept here so they cost you less:
   that was to say why the keys failed over Radmin had not one line from that day on:
   the script had never been asked. Whatever writes the script starts it, and owns
   its start at logon.
+- **A terminal inside a packaged app has a registry of its own.** `rcm shortcuts
+  install`, run from the terminal of a Store-packaged (MSIX) app — the Claude desktop
+  app, here — wrote the logon entry and read it back, `list` said "at logon:
+  AutoHotkey…", and at the next logon Windows started the old agent. Such an app's
+  processes, and every shell and program they start, write `HKCU` into a copy private
+  to the app, which Explorer never reads; a value deleted there is still in the real
+  one. Windows' own view is `Get-CimInstance Win32_StartupCommand`. From such a
+  terminal, have Windows start rcm instead (`Invoke-CimMethod -ClassName
+  Win32_Process -MethodName Create`), or use a terminal of your own. The test that
+  writes the `Run` value and reads it back passes there, and says nothing about what
+  Explorer will start.
 - **AltGr's extra Ctrl is the left one to a hook and the right one to raw input.**
   Windows adds a Ctrl to the right Alt of a layout that has AltGr. A day's trace from
   a real keyboard showed the script's hook told of `LCtrl` and raw input of a Ctrl
